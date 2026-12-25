@@ -152,7 +152,7 @@ describe('FetchNetworkClient', () => {
     const client = new FetchNetworkClient({ maxRetries: 2, retryBaseDelayMs: 1 });
     const req = createNetworkRequest({ url: 'https://example.com', method: 'GET', headers: {} });
     await expect(client.execute(req)).rejects.toMatchObject({
-      code: SyzygyErrorCode.serverError,
+      code: { rawValue: 'server_error_503' },
     });
     expect(global.fetch).toHaveBeenCalledTimes(3); // 1 initial + 2 retries
   });

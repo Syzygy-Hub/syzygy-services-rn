@@ -1,119 +1,183 @@
+import { createStorageKey, stringStorageCodec } from 'syzygy-foundation-rn';
+
 import {
-  InMemoryPushProvider,
-  createNotificationPayload,
   createAlertNotification,
   createMessageNotification,
+  createNotificationPayload,
   createSilentNotification,
+  parseNotificationPayload,
+} from '../../pushnotifications/NotificationPayload';
+import {
+  DefaultPushProvider,
+  PUSH_TOKEN_STORAGE_IDENTIFIER,
 } from '../../pushnotifications/PushProvider';
-import type { NotificationPayload } from '../../pushnotifications/PushProvider';
+import { InMemoryPushProvider } from '../../testing/InMemoryPushProvider';
+import { InMemoryStorageProvider } from '../../testing/InMemoryStorageProvider';
 
-const SAMPLE_PAYLOAD: NotificationPayload = {
-  title: 'Hello',
-  body: 'World',
-  data: { key: 'value' },
-};
-
-describe('InMemoryPushProvider', () => {
-  it('deviceToken is null before registration', () => {
-    const provider = new InMemoryPushProvider();
-    expect(provider.deviceToken).toBeNull();
+describe('parseNotificationPayload', () => {
+  it('reads APNs (push-apns)', () => {
+    expect(
+      parseNotificationPayload({ aps: { alert: { title: 'T', body: 'B' } }, route: '/a', n: 1 }),
+    ).toEqual({ title: 'T', body: 'B', route: '/a', data: { route: '/a', n: '1' } });
   });
 
-  it('requestPermission resolves to true', async () => {
-    const provider = new InMemoryPushProvider();
-    await expect(provider.requestPermission()).resolves.toBe(true);
+  it('reads an APNs string alert and JSON text input', () => {
+    expect(parseNotificationPayload('{"aps":{"alert":"B"},"o":{"a":true},"z":null}')).toEqual({
+      body: 'B',
+      data: { o: '{"a":true}', z: 'null' },
+    });
   });
 
-  it('registerToken stores the token', () => {
-    const provider = new InMemoryPushProvider();
-    provider.registerToken('token-123');
-    expect(provider.deviceToken).toBe('token-123');
+  it('reads FCM (push-fcm)', () => {
+    expect(
+      parseNotificationPayload({
+        notification: { title: 'T', body: 'B' },
+        data: { deeplink: 'app://x' },
+      }),
+    ).toEqual({ title: 'T', body: 'B', route: 'app://x', data: { deeplink: 'app://x' } });
   });
 
-  it('unregisterToken clears the token', () => {
-    const provider = new InMemoryPushProvider();
-    provider.registerToken('tok');
-    provider.unregisterToken();
-    expect(provider.deviceToken).toBeNull();
+  it('reads a flat map, with route precedence', () => {
+    expect(
+      parseNotificationPayload({ title: 'T', body: 'B', route: '', url: 'u', deeplink: 'd' }),
+    ).toEqual({ title: 'T', body: 'B', route: 'd', data: { route: '', url: 'u', deeplink: 'd' } });
   });
 
-  it('onNotification handler is called when simulateNotification is invoked', () => {
-    const provider = new InMemoryPushProvider();
-    const received: NotificationPayload[] = [];
-    provider.onNotification((p) => received.push(p));
-    provider.simulateNotification(SAMPLE_PAYLOAD);
-    expect(received).toHaveLength(1);
-    expect(received[0]).toEqual(SAMPLE_PAYLOAD);
-  });
+  it.each([undefined, null, 1, 'nope', [], { aps: 5 }, { notification: 'x', data: 3 }, { b: 1n }])(
+    'never throws for %p',
+    (raw) => {
+      expect(() => parseNotificationPayload(raw)).not.toThrow();
+    },
+  );
 
-  it('multiple handlers all receive the notification', () => {
-    const provider = new InMemoryPushProvider();
-    const log1: string[] = [];
-    const log2: string[] = [];
-    provider.onNotification((p) => log1.push(p.title));
-    provider.onNotification((p) => log2.push(p.title));
-    provider.simulateNotification(SAMPLE_PAYLOAD);
-    expect(log1).toEqual(['Hello']);
-    expect(log2).toEqual(['Hello']);
-  });
-
-  it('unsubscribe stops the handler from being called', () => {
-    const provider = new InMemoryPushProvider();
-    const received: NotificationPayload[] = [];
-    const unsub = provider.onNotification((p) => received.push(p));
-    unsub();
-    provider.simulateNotification(SAMPLE_PAYLOAD);
-    expect(received).toHaveLength(0);
+  it('has factory helpers', () => {
+    expect(createNotificationPayload('a', 'b')).toEqual({ title: 'a', body: 'b', data: {} });
+    expect(createAlertNotification('a', 'b').data).toEqual({ type: 'alert' });
+    expect(createMessageNotification('a', 'b', '7').data).toEqual({
+      type: 'message',
+      threadId: '7',
+    });
+    expect(createSilentNotification({ url: 'u' })).toEqual({
+      data: { type: 'silent', url: 'u' },
+      route: 'u',
+    });
   });
 });
 
-// ---------------------------------------------------------------------------
-// NotificationPayload factory helpers
-// ---------------------------------------------------------------------------
-
-describe('NotificationPayload factory helpers', () => {
-  it('createNotificationPayload sets title, body, and data', () => {
-    const p = createNotificationPayload('Title', 'Body', { key: 'value' });
-    expect(p.title).toBe('Title');
-    expect(p.body).toBe('Body');
-    expect(p.data).toEqual({ key: 'value' });
+describe('DefaultPushProvider', () => {
+  it('has no permission without an adapter', async () => {
+    await expect(new DefaultPushProvider().requestPermission()).resolves.toBe(false);
   });
 
-  it('createNotificationPayload defaults data to empty object', () => {
-    const p = createNotificationPayload('T', 'B');
-    expect(p.data).toEqual({});
+  it('registers the adapter token and forgets it on unregister', async () => {
+    const deleteToken = jest.fn().mockResolvedValue(undefined);
+    const provider = new DefaultPushProvider({
+      requestPermission: async () => true,
+      getToken: async () => 'tk',
+      deleteToken,
+    });
+    const seen: (string | null)[] = [];
+    const off = provider.onTokenChange((t) => seen.push(t));
+    await expect(provider.requestPermission()).resolves.toBe(true);
+    expect(provider.deviceToken).toBe('tk');
+    provider.unregister();
+    expect(provider.deviceToken).toBeNull();
+    off();
+    provider.registerToken('other');
+    expect(seen).toEqual(['tk', null]);
+    expect(deleteToken).toHaveBeenCalled();
   });
 
-  it('createAlertNotification sets type=alert in data', () => {
-    const p = createAlertNotification('Alert!', 'Something happened');
-    expect(p.title).toBe('Alert!');
-    expect(p.body).toBe('Something happened');
-    expect(p.data).toEqual({ type: 'alert' });
+  it('turns an adapter error into false', async () => {
+    const provider = new DefaultPushProvider({
+      requestPermission: async () => Promise.reject(new Error('x')),
+    });
+    await expect(provider.requestPermission()).resolves.toBe(false);
   });
 
-  it('createMessageNotification sets type=message and threadId', () => {
-    const p = createMessageNotification('Alice', 'Hey!', 'thread-42');
-    expect(p.title).toBe('Alice');
-    expect(p.body).toBe('Hey!');
-    expect(p.data).toEqual({ type: 'message', threadId: 'thread-42' });
+  it('delivers received notifications and taps until unsubscribed', () => {
+    const provider = new DefaultPushProvider();
+    const received = jest.fn();
+    const tapped = jest.fn();
+    const offReceived = provider.onNotification(received);
+    provider.onNotificationTap(tapped);
+    provider.handleNotification({ title: 'r' });
+    provider.handleNotificationTap({ title: 't' });
+    offReceived();
+    provider.handleNotification({ title: 'r2' });
+    expect(received).toHaveBeenCalledTimes(1);
+    expect(tapped).toHaveBeenCalledWith({ title: 't', data: {} });
   });
 
-  it('createSilentNotification has empty title and body', () => {
-    const p = createSilentNotification({ jobId: '99' });
-    expect(p.title).toBe('');
-    expect(p.body).toBe('');
-    expect(p.data).toMatchObject({ type: 'silent', jobId: '99' });
+  it('keeps the latest early tap for the first listener only (push-cold-tap)', () => {
+    const provider = new DefaultPushProvider();
+    provider.handleNotificationTap({ title: 'old' });
+    provider.handleNotificationTap({ title: 'new' });
+    const first = jest.fn();
+    const second = jest.fn();
+    provider.onNotificationTap(first);
+    provider.onNotificationTap(second);
+    expect(first.mock.calls).toEqual([[{ title: 'new', data: {} }]]);
+    expect(second).not.toHaveBeenCalled();
   });
 
-  it('createNotificationPayload result can be delivered via InMemoryPushProvider', () => {
+  it('InMemoryPushProvider grants permission and simulates', async () => {
     const provider = new InMemoryPushProvider();
-    const received: NotificationPayload[] = [];
-    provider.onNotification((p) => received.push(p));
+    const received = jest.fn();
+    provider.onNotification(received);
+    await expect(provider.requestPermission()).resolves.toBe(true);
+    provider.simulateNotification(createNotificationPayload('a', 'b', { k: 'v' }));
+    expect(received).toHaveBeenCalledWith({ title: 'a', body: 'b', data: { k: 'v' } });
+  });
+});
 
-    const payload = createMessageNotification('Bob', 'Hello!', 'thread-1');
-    provider.simulateNotification(payload);
+describe('device token persistence', () => {
+  const key = createStorageKey<string>(
+    PUSH_TOKEN_STORAGE_IDENTIFIER,
+    undefined,
+    stringStorageCodec,
+  );
 
-    expect(received).toHaveLength(1);
-    expect(received[0].title).toBe('Bob');
+  it('persists, restores and removes the token', async () => {
+    const storage = new InMemoryStorageProvider();
+    const first = new DefaultPushProvider(undefined, storage);
+    first.registerToken('tk');
+    await first.flush();
+    await expect(storage.get(key)).resolves.toBe('tk');
+    const second = new DefaultPushProvider(undefined, storage);
+    await second.restore();
+    expect(second.deviceToken).toBe('tk');
+    second.unregister();
+    await second.flush();
+    await expect(storage.get(key)).resolves.toBeUndefined();
+  });
+
+  it.each(['registerToken', 'unregister'] as const)('%s before restore wins', async (action) => {
+    const storage = new InMemoryStorageProvider();
+    await storage.set('old', key);
+    const provider = new DefaultPushProvider(undefined, storage);
+    if (action === 'registerToken') provider.registerToken('new');
+    else provider.unregister();
+    await provider.restore();
+    await provider.flush();
+    expect(provider.deviceToken).toBe(action === 'registerToken' ? 'new' : null);
+    await expect(storage.get(key)).resolves.toBe(action === 'registerToken' ? 'new' : undefined);
+  });
+
+  it('logs storage failures and keeps the token in memory', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const fail = async (): Promise<never> => Promise.reject(new Error('locked'));
+    const provider = new DefaultPushProvider(undefined, {
+      get: fail,
+      set: fail,
+      remove: fail,
+      clear: fail,
+    });
+    await provider.restore();
+    provider.registerToken('tk');
+    await provider.flush();
+    expect(provider.deviceToken).toBe('tk');
+    expect(warn).toHaveBeenCalledTimes(2);
+    warn.mockRestore();
   });
 });

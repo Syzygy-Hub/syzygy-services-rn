@@ -1,7 +1,7 @@
 import os from 'os';
 import path from 'path';
 
-import { NodeFileProvider } from '../../filemanagement/FileProvider';
+import { NodeFileProvider } from '../../filemanagement/NodeFileProvider';
 
 describe('NodeFileProvider', () => {
   const provider = new NodeFileProvider();

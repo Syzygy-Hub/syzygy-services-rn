@@ -1,55 +1,162 @@
+import { createNetworkResponse, SyzygyErrorCode, SyzygyErrorSeverity } from 'syzygy-foundation-rn';
 import type {
   LoggerProtocol,
   NetworkClientProtocol,
   NetworkRequest,
   NetworkResponse,
+  SyzygyError,
 } from 'syzygy-foundation-rn';
-import { SyzygyErrorCode, SyzygyErrorSeverity } from 'syzygy-foundation-rn';
+
+import { redactUrl } from '../redaction/Redaction';
 
 // ---------------------------------------------------------------------------
-// NetworkError — local SyzygyError implementation
+// NetworkError
 // ---------------------------------------------------------------------------
 
-/**
- * A concrete {@link Error} that carries a {@link SyzygyErrorCode} and severity.
- * Used by {@link FetchNetworkClient} to surface HTTP/network failures.
- */
-export class NetworkError extends Error {
-  /** @inheritdoc */
+/** Details of the HTTP response behind a {@link NetworkError}. */
+export interface NetworkErrorResponse {
+  readonly statusCode: number;
+  readonly headers: Record<string, string>;
+  readonly body: Uint8Array;
+}
+
+/** A network or HTTP failure. For HTTP failures the message is `HTTP <status>`. */
+export class NetworkError extends Error implements SyzygyError {
   readonly code: SyzygyErrorCode;
-  /** @inheritdoc */
   readonly severity: SyzygyErrorSeverity;
-  /** @inheritdoc */
   readonly underlyingError?: Error;
+  /** HTTP status, when a response was received. */
+  readonly statusCode?: number;
+  /** Response headers (lower-case names), when a response was received. */
+  readonly headers?: Record<string, string>;
+  /** Response body, when a response was received. Never logged by the library. */
+  readonly body?: Uint8Array;
 
   constructor(
     message: string,
     code: SyzygyErrorCode,
     severity: SyzygyErrorSeverity = SyzygyErrorSeverity.Error,
     underlyingError?: Error,
+    response?: NetworkErrorResponse,
   ) {
     super(message);
     this.name = 'NetworkError';
     this.code = code;
     this.severity = severity;
     this.underlyingError = underlyingError;
+    this.statusCode = response?.statusCode;
+    this.headers = response?.headers;
+    this.body = response?.body;
+  }
+
+  /** The error for a non-2xx response. */
+  static http(response: NetworkErrorResponse): NetworkError {
+    return new NetworkError(
+      `HTTP ${response.statusCode}`,
+      errorCodeForStatus(response.statusCode),
+      SyzygyErrorSeverity.Error,
+      undefined,
+      response,
+    );
+  }
+
+  /** The error for a cancelled request or a disposed client. */
+  static cancelled(message = 'Request cancelled'): NetworkError {
+    return new NetworkError(message, SyzygyErrorCode.cancelled);
   }
 }
 
+function errorCodeForStatus(status: number): SyzygyErrorCode {
+  if (status === 401) return SyzygyErrorCode.unauthenticated;
+  if (status === 403) return SyzygyErrorCode.forbidden;
+  if (status === 404) return SyzygyErrorCode.notFound;
+  if (status >= 300 && status <= 399) return new SyzygyErrorCode(`redirect_${status}`);
+  if (status >= 400 && status <= 499) return new SyzygyErrorCode(`client_error_${status}`);
+  if (status >= 500 && status <= 599) return new SyzygyErrorCode(`server_error_${status}`);
+  return SyzygyErrorCode.unknown;
+}
+
 // ---------------------------------------------------------------------------
-// RequestInterceptor
+// Options
 // ---------------------------------------------------------------------------
 
-/**
- * Intercepts a {@link NetworkRequest} before it is executed.
- * Implementations may add headers, sign requests, or log outgoing calls.
- */
+/** Intercepts a {@link NetworkRequest} before it is executed. */
 export interface RequestInterceptor {
-  /**
-   * Called before the request is dispatched.
-   * Return the (potentially modified) request that should be sent.
-   */
+  /** Return the (possibly modified) request that should be sent. */
   intercept(request: NetworkRequest): NetworkRequest | Promise<NetworkRequest>;
+}
+
+/** Sleeps for `ms` between retries. Inject a stub in tests. */
+export type BackoffClock = (ms: number) => Promise<void>;
+
+/** The parts of a `fetch` response the client uses. */
+export interface FetchResponseLike {
+  readonly status: number;
+  readonly headers: { forEach(callback: (value: string, key: string) => void): void };
+  arrayBuffer(): Promise<ArrayBuffer>;
+  readonly redirected?: boolean;
+  /** Final URL of the response. */
+  readonly url?: string;
+}
+
+/** The request passed to a {@link FetchFunction}. */
+export interface FetchRequestInit {
+  method: string;
+  headers: Record<string, string>;
+  body?: ArrayBuffer;
+  signal: AbortSignal;
+  /** Set for token refresh. React Native ignores it. */
+  redirect?: 'manual';
+}
+
+/** A request that must not be redirected. */
+export type NoRedirectRequest = NetworkRequest & { readonly redirect?: 'manual' };
+
+/** A `fetch`-compatible function, for example one that pins certificates. */
+export type FetchFunction = (url: string, init: FetchRequestInit) => Promise<FetchResponseLike>;
+
+export const BACKOFF_BASE_MS = 500;
+export const BACKOFF_MULTIPLIER = 2.0;
+export const BACKOFF_CAP_MS = 8000;
+export const MAX_RETRY_ATTEMPTS = 3;
+
+const RETRYABLE_STATUSES = [408, 429, 500, 502, 503, 504];
+const IDEMPOTENT_METHODS = ['GET', 'HEAD', 'PUT', 'DELETE'];
+
+/** Configuration options for {@link FetchNetworkClient}. */
+export interface FetchNetworkClientOptions {
+  /** Retries after the first attempt; `0` means exactly one attempt. Default 3. */
+  maxRetries?: number;
+  retryBaseDelayMs?: number;
+  /** Cap for back-off and for `Retry-After`. */
+  retryCapMs?: number;
+  /** Applied to every request before dispatch. */
+  interceptors?: RequestInterceptor[];
+  backoffClock?: BackoffClock;
+  /** When set, requests, responses and errors are logged with URLs redacted. */
+  logger?: LoggerProtocol;
+  /** Your own HTTP client. Defaults to the global `fetch`. */
+  fetch?: FetchFunction;
+}
+
+/** Retry delay: a numeric `Retry-After`, else full jitter. `retry` starts at 0. */
+export function retryDelayMs(
+  retry: number,
+  retryAfter: string | undefined,
+  baseMs: number = BACKOFF_BASE_MS,
+  capMs: number = BACKOFF_CAP_MS,
+): number {
+  if (retryAfter !== undefined && /^\s*\d+(\.\d+)?\s*$/.test(retryAfter)) {
+    return Math.min(capMs, Number(retryAfter) * 1000);
+  }
+  return Math.random() * Math.min(capMs, baseMs * Math.pow(BACKOFF_MULTIPLIER, retry));
+}
+
+function canRetry(request: NetworkRequest): boolean {
+  return (
+    IDEMPOTENT_METHODS.includes(request.method) ||
+    Object.keys(request.headers).some((k) => k.toLowerCase() === 'idempotency-key')
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -57,63 +164,12 @@ export interface RequestInterceptor {
 // ---------------------------------------------------------------------------
 
 /**
- * Injectable backoff clock for retry back-off.
+ * `fetch`-based {@link NetworkClientProtocol}.
  *
- * The default implementation uses `setTimeout`; in tests, pass a deterministic
- * stub that records delays and resolves immediately — mirroring the
- * injectable-clock pattern used in the Android `OkHttpNetworkClient`.
- *
- * @param ms  Milliseconds to sleep.
- */
-export type BackoffClock = (ms: number) => Promise<void>;
-
-// ---------------------------------------------------------------------------
-// Canonical backoff policy (all 4 platforms must match)
-// delay = random(0, min(cap, base * multiplier^attempt))
-// ---------------------------------------------------------------------------
-
-/** Base delay in milliseconds for exponential back-off. */
-export const BACKOFF_BASE_MS = 500;
-/** Multiplier applied to the base delay on each successive attempt. */
-export const BACKOFF_MULTIPLIER = 2.0;
-/** Maximum delay cap in milliseconds for any single back-off sleep. */
-export const BACKOFF_CAP_MS = 8000;
-/** Maximum number of retry attempts before giving up. */
-export const MAX_RETRY_ATTEMPTS = 3;
-
-/** Configuration options for {@link FetchNetworkClient}. */
-export interface FetchNetworkClientOptions {
-  /** Maximum number of automatic retries on server errors (5xx). Default: {@link MAX_RETRY_ATTEMPTS}. */
-  maxRetries?: number;
-  /** Base delay (ms) for exponential back-off. Default: {@link BACKOFF_BASE_MS}. */
-  retryBaseDelayMs?: number;
-  /** Cap (ms) for exponential back-off. Default: {@link BACKOFF_CAP_MS}. */
-  retryCapMs?: number;
-  /** Interceptors applied to every request before dispatch. */
-  interceptors?: RequestInterceptor[];
-  /**
-   * Backoff clock used between retry attempts.  Defaults to a `setTimeout`-
-   * backed promise; inject a deterministic stub in tests to eliminate real
-   * timer waits and assert exact back-off values.
-   */
-  backoffClock?: BackoffClock;
-  /**
-   * Optional logger.  When provided, every request, response and error is
-   * logged via the supplied {@link LoggerProtocol}.  When `undefined` (the
-   * default), the logging path is never entered — zero overhead.
-   */
-  logger?: LoggerProtocol;
-}
-
-/**
- * Fetch-based implementation of {@link NetworkClientProtocol}.
- *
- * Features:
- * - Supports GET, POST, PUT, DELETE, PATCH (driven by {@link NetworkRequest.method})
- * - Per-request timeout via {@link AbortController}
- * - Automatic retry with exponential back-off for 5xx responses (up to `maxRetries`)
- * - Request interceptor pipeline
- * - Maps network/HTTP failures to {@link NetworkError}
+ * - Every non-2xx response throws a {@link NetworkError}.
+ * - GET, HEAD, PUT, DELETE and requests with an `Idempotency-Key` header are
+ *   retried on transport errors, timeouts and 408, 429, 500, 502, 503, 504.
+ * - `timeoutSeconds` covers each attempt, including reading the body.
  */
 export class FetchNetworkClient implements NetworkClientProtocol {
   private readonly maxRetries: number;
@@ -122,206 +178,207 @@ export class FetchNetworkClient implements NetworkClientProtocol {
   private readonly interceptors: RequestInterceptor[];
   private readonly backoffClock: BackoffClock;
   private readonly logger?: LoggerProtocol;
+  private readonly fetchFunction?: FetchFunction;
+  private readonly _cancellers = new Set<() => void>();
   private _disposed = false;
 
   constructor(options: FetchNetworkClientOptions = {}) {
-    this.maxRetries = options.maxRetries ?? MAX_RETRY_ATTEMPTS;
+    this.maxRetries = Math.max(0, options.maxRetries ?? MAX_RETRY_ATTEMPTS);
     this.retryBaseDelayMs = options.retryBaseDelayMs ?? BACKOFF_BASE_MS;
     this.retryCapMs = options.retryCapMs ?? BACKOFF_CAP_MS;
     this.interceptors = options.interceptors ?? [];
     this.backoffClock = options.backoffClock ?? defaultBackoffClock;
     this.logger = options.logger;
+    this.fetchFunction = options.fetch;
   }
 
-  /**
-   * Releases this client.  After `dispose()` is called:
-   * - No further requests are accepted; `execute()` will throw a
-   *   {@link NetworkError} with code {@link SyzygyErrorCode.unknown}.
-   * - Calling `dispose()` more than once is a safe no-op.
-   */
+  /** Cancels in-flight requests; later calls to `execute()` throw. Safe to call twice. */
   dispose(): void {
     this._disposed = true;
+    this._cancellers.forEach((cancel) => cancel());
+    this._cancellers.clear();
   }
 
-  /**
-   * Executes a {@link NetworkRequest} and returns the {@link NetworkResponse}.
-   *
-   * Retries are performed only on 5xx server errors (not 4xx client errors or timeouts).
-   * Each retry waits `retryBaseDelayMs * 2^attempt` milliseconds.
-   *
-   * @throws {@link NetworkError} on timeout, network failure, or unrecoverable HTTP error.
-   * @throws {@link NetworkError} (unknown) if the client has been disposed.
-   */
+  /** @throws {@link NetworkError} */
   async execute(request: NetworkRequest): Promise<NetworkResponse> {
-    if (this._disposed) {
-      throw new NetworkError(
-        'NetworkClient has been disposed',
-        SyzygyErrorCode.unknown,
-        SyzygyErrorSeverity.Error,
-      );
-    }
+    this._throwIfDisposed();
     let intercepted = request;
     for (const interceptor of this.interceptors) {
       intercepted = await interceptor.intercept(intercepted);
     }
 
-    if (this.logger) {
-      const safeHeaders = Object.fromEntries(
-        Object.entries(intercepted.headers).filter(([k]) => k.toLowerCase() !== 'authorization'),
-      );
-      this.logger.debug(`[NetworkClient] --> ${intercepted.method} ${intercepted.url}`, {
-        method: intercepted.method,
-        url: intercepted.url,
-        headerKeys: Object.keys(safeHeaders).join(','),
-        bodySize: String(intercepted.body ? intercepted.body.byteLength : 0),
-      });
-    }
+    const url = redactUrl(intercepted.url);
+    this.logger?.debug(`[NetworkClient] --> ${intercepted.method} ${url}`, {
+      method: intercepted.method,
+      url,
+      headerKeys: Object.keys(intercepted.headers)
+        .filter((k) => k.toLowerCase() !== 'authorization')
+        .join(','),
+      bodySize: String(intercepted.body ? intercepted.body.byteLength : 0),
+    });
 
     const startTime = Date.now();
-    let lastError: NetworkError | undefined;
+    const retries = canRetry(intercepted) ? this.maxRetries : 0;
 
-    for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
-      if (attempt > 0) {
-        const cap = Math.min(
-          this.retryCapMs,
-          this.retryBaseDelayMs * Math.pow(BACKOFF_MULTIPLIER, attempt - 1),
-        );
-        await this.backoffClock(Math.random() * cap);
-      }
+    for (let attempt = 0; ; attempt++) {
       try {
+        this._throwIfDisposed();
         const response = await this._executeOnce(intercepted);
-        if (this.logger) {
-          const elapsed = Date.now() - startTime;
-          this.logger.debug(`[NetworkClient] <-- ${response.statusCode}`, {
-            statusCode: String(response.statusCode),
-            elapsedMs: String(elapsed),
-            bodySize: String(response.data.byteLength),
-          });
-        }
+        this.logger?.debug(`[NetworkClient] <-- ${response.statusCode}`, {
+          statusCode: String(response.statusCode),
+          elapsedMs: String(Date.now() - startTime),
+          bodySize: String(response.data.byteLength),
+        });
         return response;
       } catch (err) {
-        const netErr = err as NetworkError;
-        // Retry only on server errors; propagate others immediately
-        if (netErr.code?.rawValue === SyzygyErrorCode.serverError.rawValue) {
-          lastError = netErr;
-          continue;
-        }
-        if (this.logger) {
-          const elapsed = Date.now() - startTime;
-          this.logger.error(
-            `[NetworkClient] ERROR ${intercepted.method} ${intercepted.url}`,
-            netErr,
-            { elapsedMs: String(elapsed) },
+        const error = err as NetworkError;
+        const transient =
+          error.statusCode !== undefined
+            ? RETRYABLE_STATUSES.includes(error.statusCode)
+            : error.code.equals(SyzygyErrorCode.timeout) ||
+              error.code.equals(SyzygyErrorCode.networkUnavailable);
+        if (!transient || attempt >= retries) {
+          // Without the response, so a logger cannot serialize headers or the body.
+          this.logger?.error(
+            `[NetworkClient] ERROR ${intercepted.method} ${url}`,
+            new NetworkError(error.message, error.code, error.severity),
+            { elapsedMs: String(Date.now() - startTime) },
           );
+          throw error;
         }
-        throw err;
+        const delay = retryDelayMs(
+          attempt,
+          error.headers?.['retry-after'],
+          this.retryBaseDelayMs,
+          this.retryCapMs,
+        );
+        await this._cancellable(this.backoffClock(delay));
       }
     }
+  }
 
-    if (this.logger && lastError) {
-      const elapsed = Date.now() - startTime;
-      this.logger.error(
-        `[NetworkClient] FAILED ${intercepted.method} ${intercepted.url}`,
-        lastError,
-        { elapsedMs: String(elapsed) },
+  private _throwIfDisposed(): void {
+    if (this._disposed) throw NetworkError.cancelled('NetworkClient has been disposed');
+  }
+
+  /** Rejects with a cancelled error if the client is disposed while `work` runs. */
+  private _cancellable<T>(work: Promise<T>, onCancel?: () => void): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const cancel = (): void => {
+        onCancel?.();
+        reject(NetworkError.cancelled('NetworkClient has been disposed'));
+      };
+      this._cancellers.add(cancel);
+      work.then(
+        (value) => {
+          this._cancellers.delete(cancel);
+          resolve(value);
+        },
+        (error: unknown) => {
+          this._cancellers.delete(cancel);
+          reject(error);
+        },
       );
-    }
-    throw lastError!;
+      if (this._disposed) cancel();
+    });
   }
 
   private async _executeOnce(request: NetworkRequest): Promise<NetworkResponse> {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), request.timeoutSeconds * 1000);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        // Reject first so the timeout wins over the abort error.
+        reject(
+          new NetworkError(
+            `Request timed out after ${request.timeoutSeconds}s`,
+            SyzygyErrorCode.timeout,
+          ),
+        );
+        controller.abort();
+      }, request.timeoutSeconds * 1000);
+    });
 
-    let rawResponse: Response;
     try {
-      rawResponse = await fetch(request.url, {
+      const exchange = Promise.race([this._exchange(request, controller.signal), timeout]);
+      return await this._cancellable(exchange, () => controller.abort());
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async _exchange(request: NetworkRequest, signal: AbortSignal): Promise<NetworkResponse> {
+    let statusCode: number;
+    let data: Uint8Array;
+    const headers: Record<string, string> = {};
+    const { redirect } = request as NoRedirectRequest;
+    let followed = false;
+    try {
+      const send = this.fetchFunction ?? (fetch as unknown as FetchFunction);
+      const raw = await send(request.url, {
         method: request.method,
         headers: request.headers,
-        body: request.body,
-        signal: controller.signal,
+        // A copy of exactly the body bytes, accepted by every `fetch`.
+        body: request.body && (new Uint8Array(request.body).buffer as ArrayBuffer),
+        signal,
+        ...(redirect && { redirect }),
       });
+      statusCode = raw.status;
+      followed = redirect !== undefined && wasRedirected(raw, request.url);
+      raw.headers.forEach((value, key) => {
+        headers[key.toLowerCase()] = value;
+      });
+      data =
+        request.method === 'HEAD' || statusCode === 204 || statusCode === 205
+          ? new Uint8Array(0)
+          : new Uint8Array(await raw.arrayBuffer());
     } catch (err) {
-      clearTimeout(timer);
       const error = err as Error;
-      if (error.name === 'AbortError') {
-        throw new NetworkError(
-          `Request timed out after ${request.timeoutSeconds}s`,
-          SyzygyErrorCode.timeout,
-          SyzygyErrorSeverity.Error,
-          error,
-        );
-      }
+      if (error.name === 'AbortError') throw NetworkError.cancelled();
       throw new NetworkError(
-        `Network request failed: ${error.message}`,
+        'Network request failed',
         SyzygyErrorCode.networkUnavailable,
         SyzygyErrorSeverity.Error,
         error,
       );
-    } finally {
-      clearTimeout(timer);
     }
 
-    const arrayBuffer = await rawResponse.arrayBuffer();
-    const data = new Uint8Array(arrayBuffer);
-
-    const headers: Record<string, string> = {};
-    rawResponse.headers.forEach((value, key) => {
-      headers[key] = value;
-    });
-
-    const statusCode = rawResponse.status;
-    const response = buildResponse(statusCode, data, headers);
-
-    if (response.isServerError) {
-      throw new NetworkError(
-        `Server error: ${statusCode}`,
-        SyzygyErrorCode.serverError,
-        SyzygyErrorSeverity.Error,
-      );
+    if (followed) {
+      // Carries no status, so the target's answer is never taken as the endpoint's.
+      throw new NetworkError('Request was redirected', new SyzygyErrorCode('redirected'));
     }
-
-    if (statusCode === 401) {
-      throw new NetworkError(
-        'Unauthenticated',
-        SyzygyErrorCode.unauthenticated,
-        SyzygyErrorSeverity.Error,
-      );
+    if (statusCode === 0) {
+      throw new NetworkError('Network request failed', SyzygyErrorCode.networkUnavailable);
     }
-    if (statusCode === 403) {
-      throw new NetworkError('Forbidden', SyzygyErrorCode.forbidden, SyzygyErrorSeverity.Error);
+    if (statusCode < 200 || statusCode > 299) {
+      throw NetworkError.http({ statusCode, headers, body: data });
     }
-    if (statusCode === 404) {
-      throw new NetworkError('Not found', SyzygyErrorCode.notFound, SyzygyErrorSeverity.Error);
-    }
-
-    return response;
+    return createNetworkResponse({ statusCode, data, headers });
   }
 }
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
+/** React Native's `fetch` has no `redirected`, so the final URL is compared instead. */
+function wasRedirected(response: FetchResponseLike, requested: string): boolean {
+  if (response.redirected !== undefined) return response.redirected;
+  return !!response.url && comparableUrl(response.url) !== comparableUrl(requested);
+}
 
-function buildResponse(
-  statusCode: number,
-  data: Uint8Array,
-  headers: Record<string, string>,
-): NetworkResponse {
-  return {
-    statusCode,
-    data,
-    headers,
-    get isSuccess(): boolean {
-      return statusCode >= 200 && statusCode <= 299;
-    },
-    get isClientError(): boolean {
-      return statusCode >= 400 && statusCode <= 499;
-    },
-    get isServerError(): boolean {
-      return statusCode >= 500 && statusCode <= 599;
-    },
-  };
+/** Removes differences a platform may introduce without any redirect. */
+function comparableUrl(url: string): string {
+  const match = /^([a-z][a-z0-9+.-]*):\/\/([^/?#]*)([^#]*)/i.exec(url);
+  if (!match) return url;
+  const scheme = match[1].toLowerCase();
+  const port = scheme === 'https' ? /:443$/ : /:80$/;
+  const path = match[3].startsWith('/') ? match[3] : `/${match[3]}`;
+  return `${scheme}://${match[2].toLowerCase().replace(port, '')}${safeDecode(path)}`;
+}
+
+function safeDecode(text: string): string {
+  try {
+    return decodeURI(text);
+  } catch {
+    return text;
+  }
 }
 
 function defaultBackoffClock(ms: number): Promise<void> {

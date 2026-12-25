@@ -1,4 +1,4 @@
-import { ConsoleCrashReporter, InMemoryCrashReporter } from '../../crashreporting/CrashReporter';
+import { ConsoleCrashReporter, InMemoryCrashReporter } from '../../testing/CrashReporters';
 
 // ---------------------------------------------------------------------------
 // InMemoryCrashReporter
@@ -136,7 +136,7 @@ describe('ConsoleCrashReporter', () => {
       '[CrashReporter] CRASH:',
       'uh oh',
       expect.any(Object),
-      expect.objectContaining({ userId: 'u42' }),
+      expect.objectContaining({ userId: '<redacted>' }),
     );
   });
 

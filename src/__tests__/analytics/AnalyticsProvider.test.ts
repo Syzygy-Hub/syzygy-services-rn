@@ -3,7 +3,7 @@ import { createAnalyticsEvent } from 'syzygy-foundation-rn';
 import {
   ConsoleAnalyticsProvider,
   InMemoryAnalyticsProvider,
-} from '../../analytics/AnalyticsProvider';
+} from '../../testing/AnalyticsProviders';
 
 // ---------------------------------------------------------------------------
 // InMemoryAnalyticsProvider
@@ -84,10 +84,12 @@ describe('ConsoleAnalyticsProvider', () => {
   let consoleSpy: jest.SpyInstance;
 
   beforeEach(() => {
+    (globalThis as { __DEV__?: boolean }).__DEV__ = true;
     consoleSpy = jest.spyOn(console, 'log').mockImplementation(() => undefined);
   });
 
   afterEach(() => {
+    delete (globalThis as { __DEV__?: boolean }).__DEV__;
     consoleSpy.mockRestore();
   });
 
@@ -98,7 +100,7 @@ describe('ConsoleAnalyticsProvider', () => {
     expect(consoleSpy).toHaveBeenCalledWith(
       '[Analytics] track',
       'page_view',
-      expect.objectContaining({ sessionId: provider.sessionId }),
+      expect.objectContaining({ sessionId: '<redacted>' }),
       expect.anything(),
     );
   });
@@ -118,7 +120,18 @@ describe('ConsoleAnalyticsProvider', () => {
     const provider = new ConsoleAnalyticsProvider();
     provider.identify('u2', { email: 'a@b.com' });
     expect(provider.userProperties.userId).toBe('u2');
-    expect(consoleSpy).toHaveBeenCalledWith('[Analytics] identify', 'u2', { email: 'a@b.com' });
+    expect(consoleSpy).toHaveBeenCalledWith('[Analytics] identify', '<redacted>', {
+      email: '<redacted>',
+    });
+  });
+
+  it('logs nothing outside __DEV__', () => {
+    (globalThis as { __DEV__?: boolean }).__DEV__ = false;
+    const provider = new ConsoleAnalyticsProvider();
+    provider.track(createAnalyticsEvent('page_view'));
+    provider.identify('u', {});
+    provider.reset();
+    expect(consoleSpy).not.toHaveBeenCalled();
   });
 
   it('reset generates a new sessionId', () => {

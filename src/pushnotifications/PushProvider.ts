@@ -1,216 +1,177 @@
-/**
- * Payload delivered with an incoming push notification.
- *
- * ## Real FCM / APNs Integration
- *
- * ### Firebase Cloud Messaging (Android + iOS)
- * 1. Install `@react-native-firebase/app` and `@react-native-firebase/messaging`.
- * 2. Follow the Firebase console setup to download `google-services.json` (Android)
- *    and `GoogleService-Info.plist` (iOS) and place them in the project roots.
- * 3. Call `messaging().requestPermission()` instead of `InMemoryPushProvider.requestPermission()`.
- * 4. Obtain the FCM token via `messaging().getToken()` and pass it to your backend.
- * 5. Register foreground message handler:
- *    ```ts
- *    messaging().onMessage(async (remoteMessage) => {
- *      const payload = createNotificationPayload(
- *        remoteMessage.notification?.title ?? '',
- *        remoteMessage.notification?.body ?? '',
- *        remoteMessage.data ?? {},
- *      );
- *      pushProvider.simulateNotification(payload); // or forward to your UI
- *    });
- *    ```
- * 6. For background/quit-state messages use `messaging().setBackgroundMessageHandler()`.
- *
- * ### Apple Push Notification service (APNs)
- * 1. Enable the Push Notifications capability in your Xcode project (Signing & Capabilities).
- * 2. Create an APNs Authentication Key (.p8) or APNs certificate in the Apple Developer portal.
- * 3. Upload the key/certificate to your backend or Firebase console.
- * 4. On the React Native side, request permissions via `@notifee/react-native` or
- *    `react-native-permissions`, then retrieve the APNs device token:
- *    ```ts
- *    import { getAPNSToken } from '@react-native-firebase/messaging';
- *    const apnsToken = await getAPNSToken();
- *    ```
- * 5. Exchange the APNs token for an FCM token when using Firebase as the delivery layer.
- * 6. Handle incoming APNs notifications by implementing `UNUserNotificationCenterDelegate`
- *    (native) or by hooking into the `messaging().onMessage` / `onNotificationOpenedApp`
- *    callbacks (React Native / Firebase).
- */
-export interface NotificationPayload {
-  /** Human-readable title displayed in the notification banner. */
-  readonly title: string;
-  /** Body copy of the notification. */
-  readonly body: string;
-  /** Arbitrary key-value data attached by the server. */
-  readonly data: Record<string, unknown>;
-}
+import { createStorageKey } from 'syzygy-foundation-rn';
+import type { LoggerProtocol, StorageProvider } from 'syzygy-foundation-rn';
 
-// ---------------------------------------------------------------------------
-// NotificationPayload factory helpers
-// ---------------------------------------------------------------------------
+import { compatStringCodec } from '../internal/codecs';
+import { warn } from '../internal/log';
 
-/**
- * Creates a {@link NotificationPayload} with the given fields.
- *
- * @param title  Notification banner title.
- * @param body   Notification body text.
- * @param data   Optional key-value data map.  Defaults to an empty object.
- *
- * @example
- * ```ts
- * const payload = createNotificationPayload('New message', 'You have 3 unread messages');
- * ```
- */
-export function createNotificationPayload(
-  title: string,
-  body: string,
-  data: Record<string, unknown> = {},
-): NotificationPayload {
-  return { title, body, data };
-}
+import { parseNotificationPayload } from './NotificationPayload';
+import type { NotificationPayload } from './NotificationPayload';
 
-/**
- * Creates a {@link NotificationPayload} representing a simple alert.
- *
- * @param title  Alert title.
- * @param message  Alert body.
- */
-export function createAlertNotification(title: string, message: string): NotificationPayload {
-  return createNotificationPayload(title, message, { type: 'alert' });
-}
+/** Storage identifier of the persisted device token (the same as on iOS). */
+export const PUSH_TOKEN_STORAGE_IDENTIFIER = 'com.syzygy.push.deviceToken';
 
-/**
- * Creates a {@link NotificationPayload} for a chat/message notification.
- *
- * @param senderName  Display name of the sender.
- * @param preview     Text preview of the message.
- * @param threadId    Conversation or thread identifier for deep-linking.
- */
-export function createMessageNotification(
-  senderName: string,
-  preview: string,
-  threadId: string,
-): NotificationPayload {
-  return createNotificationPayload(senderName, preview, { type: 'message', threadId });
-}
+const TOKEN_KEY = createStorageKey<string>(
+  PUSH_TOKEN_STORAGE_IDENTIFIER,
+  undefined,
+  compatStringCodec,
+);
 
-/**
- * Creates a {@link NotificationPayload} for a data-only (silent) push.
- * Silent pushes carry no visible UI — the app wakes in the background to
- * process the payload.
- *
- * @param data  Arbitrary key-value data for background processing.
- */
-export function createSilentNotification(data: Record<string, unknown>): NotificationPayload {
-  return createNotificationPayload('', '', { type: 'silent', ...data });
-}
-
-/** Handler called when a push notification is received. */
 export type NotificationHandler = (payload: NotificationPayload) => void;
+export type TokenListener = (token: string | null) => void;
 
 /**
- * Contract for push-notification token management and notification handling.
- *
- * In a real React Native application this would delegate to the native push
- * notification module (APNs / FCM).  The {@link InMemoryPushProvider} below
- * is a pure-JS stub suitable for testing and server-side rendering.
+ * The app's link to its push service (APNs, FCM or any other): permission and
+ * token.
  */
-export interface PushProvider {
-  /**
-   * Requests push-notification permission from the OS.
-   * Returns `true` when permission is granted, `false` otherwise.
-   */
+export interface PushAdapter {
   requestPermission(): Promise<boolean>;
+  /** When provided, the token is registered after permission is granted. */
+  getToken?(): Promise<string | null | undefined>;
+  /** Called by `unregister()`. */
+  deleteToken?(): Promise<void>;
+}
 
-  /**
-   * Registers a device push token obtained from the OS / FCM / APNs SDK.
-   * @param token  Opaque device token string.
-   */
+/** Push permission, device token and notification routing. */
+export interface PushProvider {
+  requestPermission(): Promise<boolean>;
   registerToken(token: string): void;
-
-  /**
-   * Unregisters the current device token.  Subsequent calls to
-   * {@link deviceToken} will return `null`.
-   */
-  unregisterToken(): void;
-
-  /**
-   * The most recently registered push token, or `null` when not yet
-   * registered or after {@link unregisterToken} has been called.
-   */
   readonly deviceToken: string | null;
+  /** Forgets the token. */
+  unregister(): void;
+  /** Each `on...` method returns an unsubscribe function. */
+  onTokenChange(listener: TokenListener): () => void;
+  /** Call for a notification that arrived. */
+  handleNotification(raw: unknown): NotificationPayload;
+  onNotification(listener: NotificationHandler): () => void;
+  /** Call when the user taps a notification. */
+  handleNotificationTap(raw: unknown): NotificationPayload;
+  /** A tap made before any listener existed is delivered to the first one. */
+  onNotificationTap(listener: NotificationHandler): () => void;
+}
 
-  /**
-   * Registers a handler that is invoked whenever an incoming push
-   * notification is received.
-   * @param handler  Callback receiving the {@link NotificationPayload}.
-   * @returns        An unsubscribe function; call it to stop receiving events.
-   */
-  onNotification(handler: NotificationHandler): () => void;
-
-  /**
-   * Simulates receiving a push notification.  Useful in tests and during
-   * manual QA when a real push cannot easily be triggered.
-   *
-   * @param payload  The notification to deliver to all registered handlers.
-   */
-  simulateNotification(payload: NotificationPayload): void;
+function subscribe<T>(set: Set<T>, listener: T): () => void {
+  set.add(listener);
+  return (): void => {
+    set.delete(listener);
+  };
 }
 
 /**
- * In-memory stub implementation of {@link PushProvider}.
- *
- * - Permission requests always succeed.
- * - Tokens are stored in a plain field.
- * - Notifications can be dispatched programmatically via
- *   {@link simulateNotification}.
+ * {@link PushProvider} driven by the app. Without an adapter, permission is
+ * `false`. With `storage`, the device token is kept across launches.
  */
-export class InMemoryPushProvider implements PushProvider {
+export class DefaultPushProvider implements PushProvider {
+  private readonly adapter?: PushAdapter;
+  private readonly storage?: StorageProvider;
+  private readonly logger?: LoggerProtocol;
   private _token: string | null = null;
-  private readonly _handlers = new Set<NotificationHandler>();
+  /** Set once the app registers or unregisters; a restored token is then stale. */
+  private _tokenChanged = false;
+  private _writes: Promise<void> = Promise.resolve();
+  private readonly _restored: Promise<void>;
+  private _pendingTap: NotificationPayload | undefined;
+  private readonly _tokenListeners = new Set<TokenListener>();
+  private readonly _receivedListeners = new Set<NotificationHandler>();
+  private readonly _tapListeners = new Set<NotificationHandler>();
 
-  /**
-   * Stub permission request — always resolves to `true`.
-   */
+  constructor(adapter?: PushAdapter, storage?: StorageProvider, logger?: LoggerProtocol) {
+    this.adapter = adapter;
+    this.storage = storage;
+    this.logger = logger;
+    this._restored = this._load();
+  }
+
+  /** Resolves once the stored token has been loaded. Never rejects. */
+  restore(): Promise<void> {
+    return this._restored;
+  }
+
+  /** Resolves once all pending storage writes have finished. */
+  flush(): Promise<void> {
+    return this._writes;
+  }
+
+  /** Never rejects. */
   async requestPermission(): Promise<boolean> {
-    return true;
+    let granted = false;
+    try {
+      granted = (await this.adapter?.requestPermission()) === true;
+      if (granted) {
+        const token = await this.adapter?.getToken?.();
+        if (token) this.registerToken(token);
+      }
+    } catch {
+      // A failed token fetch leaves the granted permission as it is.
+    }
+    return granted;
   }
 
-  /**
-   * Stores `token` as the current device push token.
-   */
   registerToken(token: string): void {
-    this._token = token;
+    this._tokenChanged = true;
+    this._write((storage) => storage.set(token, TOKEN_KEY));
+    this._setToken(token);
   }
 
-  /**
-   * Clears the current device push token.
-   */
-  unregisterToken(): void {
-    this._token = null;
-  }
-
-  /** The current device push token, or `null`. */
   get deviceToken(): string | null {
     return this._token;
   }
 
-  /**
-   * Registers `handler` for incoming notifications.
-   * @returns  An unsubscribe function.
-   */
-  onNotification(handler: NotificationHandler): () => void {
-    this._handlers.add(handler);
-    return (): void => {
-      this._handlers.delete(handler);
-    };
+  unregister(): void {
+    this._tokenChanged = true;
+    this._write((storage) => storage.remove(TOKEN_KEY));
+    this._setToken(null);
+    this.adapter?.deleteToken?.().catch(() => undefined);
   }
 
-  /**
-   * Delivers `payload` synchronously to all registered handlers.
-   */
-  simulateNotification(payload: NotificationPayload): void {
-    this._handlers.forEach((h) => h(payload));
+  onTokenChange(listener: TokenListener): () => void {
+    return subscribe(this._tokenListeners, listener);
+  }
+
+  handleNotification(raw: unknown): NotificationPayload {
+    const payload = parseNotificationPayload(raw);
+    this._receivedListeners.forEach((l) => l(payload));
+    return payload;
+  }
+
+  onNotification(listener: NotificationHandler): () => void {
+    return subscribe(this._receivedListeners, listener);
+  }
+
+  handleNotificationTap(raw: unknown): NotificationPayload {
+    const payload = parseNotificationPayload(raw);
+    if (this._tapListeners.size === 0) this._pendingTap = payload;
+    else this._tapListeners.forEach((l) => l(payload));
+    return payload;
+  }
+
+  onNotificationTap(listener: NotificationHandler): () => void {
+    const unsubscribe = subscribe(this._tapListeners, listener);
+    const pending = this._pendingTap;
+    this._pendingTap = undefined;
+    if (pending) listener(pending);
+    return unsubscribe;
+  }
+
+  private async _load(): Promise<void> {
+    try {
+      const stored = await this.storage?.get(TOKEN_KEY);
+      if (stored && !this._tokenChanged) this._setToken(stored);
+    } catch {
+      warn(this.logger, '[PushProvider] Could not read the stored token');
+    }
+  }
+
+  private _write(work: (storage: StorageProvider) => Promise<void>): void {
+    const storage = this.storage;
+    if (!storage) return;
+    this._writes = this._writes
+      .then(() => work(storage))
+      .catch(() => warn(this.logger, '[PushProvider] Could not update the stored token'));
+  }
+
+  private _setToken(token: string | null): void {
+    if (this._token === token) return;
+    this._token = token;
+    this._tokenListeners.forEach((l) => l(token));
   }
 }

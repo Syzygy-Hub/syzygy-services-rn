@@ -62,6 +62,8 @@ function installDelayStub(): { delays: number[] } {
   const delays: number[] = [];
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   jest.spyOn(global, 'setTimeout').mockImplementation((fn: any, ms?: number) => {
+    // The 30s request timeout must not fire.
+    if (ms === 30000) return 0 as unknown as ReturnType<typeof setTimeout>;
     if (typeof ms === 'number' && ms > 0) delays.push(ms);
     // Run immediately
     fn();

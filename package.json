@@ -1,11 +1,21 @@
 {
   "name": "syzygy-services-rn",
-  "version": "3.0.0",
+  "version": "3.5.0",
   "author": "Ayush Kumar Sethi (https://github.com/aks5686)",
   "description": "Concrete I/O service implementations for the Syzygy React Native ecosystem",
   "license": "MIT",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "typesVersions": {
+    "*": {
+      "testing": [
+        "dist/testing.d.ts"
+      ],
+      "node": [
+        "dist/node.d.ts"
+      ]
+    }
+  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Syzygy-Hub/syzygy-services-rn.git"
@@ -17,12 +27,28 @@
   "files": [
     "dist",
     "!dist/**/__tests__",
+    "testing.js",
+    "testing.d.ts",
+    "node.js",
+    "node.d.ts",
     "README.md",
     "CHANGELOG.md",
     "LICENSE"
   ],
   "exports": {
-    ".": "./dist/index.js"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./testing": {
+      "types": "./dist/testing.d.ts",
+      "default": "./dist/testing.js"
+    },
+    "./node": {
+      "types": "./dist/node.d.ts",
+      "default": "./dist/node.js"
+    },
+    "./package.json": "./package.json"
   },
   "scripts": {
     "clean": "rm -rf dist lib",
@@ -35,7 +61,7 @@
     "prepare": "npm run build"
   },
   "dependencies": {
-    "syzygy-foundation-rn": "^3.0.0"
+    "syzygy-foundation-rn": "^3.5.0"
   },
   "devDependencies": {
     "@react-native-community/eslint-plugin": "^1.3.0",

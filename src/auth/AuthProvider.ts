@@ -1,107 +1,118 @@
 import {
   AuthState,
-  SyzygyErrorCode,
+  createNetworkRequest,
   createStorageKey,
   createSyzygyTimestamp,
   isExpired,
+  SyzygyErrorCode,
 } from 'syzygy-foundation-rn';
 import type {
   AuthProvider,
   AuthStateListener,
   AuthToken,
+  LoggerProtocol,
   NetworkClientProtocol,
+  NetworkResponse,
+  StorageKey,
   StorageProvider,
 } from 'syzygy-foundation-rn';
 
-// ---------------------------------------------------------------------------
-// Storage keys
-// ---------------------------------------------------------------------------
+import { compatStringCodec } from '../internal/codecs';
+import { utf8Decode, utf8Encode } from '../internal/encoding';
+import { warn } from '../internal/log';
+import { AuthenticatedNetworkClient } from '../networking/AuthenticatedNetworkClient';
+import { FetchNetworkClient } from '../networking/NetworkClient';
+import type { NoRedirectRequest } from '../networking/NetworkClient';
+import { SecureStorageProvider } from '../persistence/SecureStorageProvider';
+import type { SecureStoreAdapter } from '../persistence/SecureStorageProvider';
 
-const ACCESS_TOKEN_KEY = createStorageKey<string>('syzygy.auth.accessToken');
-const REFRESH_TOKEN_KEY = createStorageKey<string>('syzygy.auth.refreshToken');
+import { AuthError } from './AuthError';
+import type { BiometricAuthenticator } from './BiometricAuthenticator';
+import { extractExpFromJwt } from './jwt';
+
+// Same identifiers and shape as 3.0.0.
+const ACCESS_TOKEN_KEY = createStorageKey<string>(
+  'syzygy.auth.accessToken',
+  undefined,
+  compatStringCodec,
+);
+const REFRESH_TOKEN_KEY = createStorageKey<string>(
+  'syzygy.auth.refreshToken',
+  undefined,
+  compatStringCodec,
+);
 const EXPIRES_AT_KEY = createStorageKey<number>('syzygy.auth.expiresAt');
 
-// ---------------------------------------------------------------------------
-// AuthError
-// ---------------------------------------------------------------------------
-
-/** Errors raised by {@link JWTAuthProvider}. */
-export class AuthError extends Error {
-  readonly code: SyzygyErrorCode;
-
-  private constructor(message: string, code: SyzygyErrorCode) {
-    super(message);
-    this.name = 'AuthError';
-    this.code = code;
-  }
-
-  static refreshFailed(reason: string): AuthError {
-    return new AuthError(`Token refresh failed: ${reason}`, SyzygyErrorCode.unauthenticated);
-  }
-
-  static notAuthenticated(): AuthError {
-    return new AuthError('Not authenticated', SyzygyErrorCode.unauthenticated);
-  }
+/** How `JWTAuthProvider` refreshes tokens (OAuth 2.0 `refresh_token` grant). */
+export interface TokenRefreshConfig {
+  readonly endpoint: string;
+  readonly clientId?: string;
+  readonly extraParameters?: Record<string, string>;
+  /** Request body encoding. Default `form`. */
+  readonly encoding?: 'form' | 'json';
 }
-
-// ---------------------------------------------------------------------------
-// JWTAuthProvider
-// ---------------------------------------------------------------------------
 
 /** Options for {@link JWTAuthProvider}. */
 export interface JWTAuthProviderOptions {
-  /** The storage provider used to persist tokens between sessions. */
-  storage: StorageProvider;
+  /** Token storage. Default: a `SecureStorageProvider` over `secureStore`. */
+  storage?: StorageProvider;
+  /** Used to build the default storage; ignored when `storage` is set. */
+  secureStore?: SecureStoreAdapter;
   /**
-   * Network client used when refreshing tokens.
-   * The provider calls `POST <refreshUrl>` with a JSON body
-   * `{ refreshToken }` and expects a JSON response with `accessToken` and
-   * optional `refreshToken` and `expiresIn` (seconds).
+   * Storage used by an earlier version of your app. A session found there is
+   * moved to `storage`, and removed from here once the move has been saved.
    */
+  legacyStorage?: StorageProvider;
+  /** Without it, `refresh()` throws. */
+  refresh?: TokenRefreshConfig;
+  /** A plain network client for refresh requests. Default: `FetchNetworkClient`. */
   network?: NetworkClientProtocol;
-  /** The URL to call for token refresh. Required when `network` is provided. */
-  refreshUrl?: string;
+  /** Without it, biometrics are unavailable. */
+  biometric?: BiometricAuthenticator;
+  logger?: LoggerProtocol;
 }
 
 /**
- * JWT-based implementation of {@link AuthProvider}.
+ * JWT implementation of {@link AuthProvider}.
  *
- * Responsibilities:
- * - Stores access/refresh tokens in the injected {@link StorageProvider}.
- * - Manages {@link AuthState} and notifies subscribers on every state change.
- * - Detects token expiry by inspecting `expiresAt` (persisted as a Unix ms
- *   timestamp) and the JWT `exp` claim (decoded from the base-64 payload
- *   when no explicit `expiresAt` is supplied).
- * - Performs a token refresh via the injected {@link NetworkClientProtocol}
- *   when `refresh()` is called.
+ * State changes are synchronous; storage writes run in the order of the calls
+ * and can be awaited with {@link flush}. The stored session is restored by the
+ * constructor; `authenticate()` and `signOut()` made before that finishes win.
  */
 export class JWTAuthProvider implements AuthProvider {
-  private _state: AuthState;
+  private _state: AuthState = AuthState.unauthenticated();
+  private _token: AuthToken | undefined;
+  /** Bumped by `authenticate()` and `signOut()` to discard older results. */
+  private _epoch = 0;
+  private _restore: Promise<void> | undefined;
+  private _refresh: Promise<AuthToken> | undefined;
+  private _writes: Promise<unknown> = Promise.resolve();
   private readonly _listeners = new Set<AuthStateListener>();
   private readonly storage: StorageProvider;
-  private readonly network?: NetworkClientProtocol;
-  private readonly refreshUrl?: string;
+  private readonly legacyStorage?: StorageProvider;
+  private readonly refreshConfig?: TokenRefreshConfig;
+  private readonly network: NetworkClientProtocol;
+  private readonly biometric?: BiometricAuthenticator;
+  private readonly logger?: LoggerProtocol;
 
-  constructor(options: JWTAuthProviderOptions) {
-    this.storage = options.storage;
-    this.network = options.network;
-    this.refreshUrl = options.refreshUrl;
-    this._state = AuthState.unauthenticated();
+  constructor(options: JWTAuthProviderOptions = {}) {
+    if (options.network instanceof AuthenticatedNetworkClient) {
+      throw new TypeError('JWTAuthProvider needs a plain network client for refresh requests');
+    }
+    this.logger = options.logger;
+    this.storage =
+      options.storage ?? new SecureStorageProvider(options.secureStore, { logger: options.logger });
+    this.legacyStorage = options.legacyStorage;
+    this.refreshConfig = options.refresh;
+    this.network = options.network ?? new FetchNetworkClient();
+    this.biometric = options.biometric;
+    void this.restore();
   }
 
-  // ---------------------------------------------------------------------------
-  // AuthProvider interface
-  // ---------------------------------------------------------------------------
-
-  /** The current authentication state. */
   get state(): AuthState {
     return this._state;
   }
 
-  /**
-   * Registers a listener that is called whenever the auth state changes.
-   * Returns an unsubscribe function.
-   */
   subscribe(listener: AuthStateListener): () => void {
     this._listeners.add(listener);
     return (): void => {
@@ -109,101 +120,58 @@ export class JWTAuthProvider implements AuthProvider {
     };
   }
 
-  /**
-   * Transitions the provider to the `authenticated` state, persists the token,
-   * and notifies all subscribers.
-   */
+  /** Signs in with `token` and persists it. Wins over a restore or refresh in flight. */
   authenticate(token: AuthToken): void {
-    void this._persistToken(token);
+    this._epoch++;
+    this._refresh = undefined;
+    this._token = token;
+    void this._persist(token);
     this._setState(AuthState.authenticated(token));
   }
 
+  /** Signs out and deletes the stored token. A refresh in flight then fails. */
+  signOut(): void {
+    this._epoch++;
+    this._refresh = undefined;
+    this._token = undefined;
+    void this._delete();
+    this._setState(AuthState.unauthenticated());
+  }
+
   /**
-   * Attempts to refresh the current access token via the configured network
-   * client.  Transitions to `refreshing` while in-flight and back to
-   * `authenticated` (or `unauthenticated` on failure).
-   *
-   * @throws {@link AuthError} when no refresh token is available or the
-   *         network call fails.
+   * Resolves once the stored session has been loaded. Started by the
+   * constructor and safe to call again. It never rejects; after a failed read
+   * the next call tries again.
    */
-  async refresh(): Promise<AuthToken> {
-    const currentToken = AuthState.token(this._state);
-    if (!currentToken?.refreshToken) {
-      throw AuthError.notAuthenticated();
-    }
-
-    this._setState(AuthState.refreshing());
-
-    if (!this.network || !this.refreshUrl) {
-      // Stub: no network configured — restore previous state and reject
-      this._setState(AuthState.unauthenticated());
-      throw AuthError.refreshFailed('No network client configured');
-    }
-
-    const body = new TextEncoder().encode(
-      JSON.stringify({ refreshToken: currentToken.refreshToken }),
-    );
-
-    const { createNetworkRequest } = await import('syzygy-foundation-rn');
-    const request = createNetworkRequest({
-      url: this.refreshUrl,
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body,
+  restore(): Promise<void> {
+    this._restore ??= this._load().catch(() => {
+      warn(this.logger, '[JWTAuthProvider] Could not read the stored session');
+      this._restore = undefined;
     });
+    return this._restore;
+  }
 
-    try {
-      const response = await this.network.execute(request);
-      const json = JSON.parse(new TextDecoder().decode(response.data)) as {
-        accessToken: string;
-        refreshToken?: string;
-        expiresIn?: number;
-      };
-
-      const newToken: AuthToken = {
-        accessToken: json.accessToken,
-        refreshToken: json.refreshToken ?? currentToken.refreshToken,
-        expiresAt: json.expiresIn
-          ? createSyzygyTimestamp(Date.now() + json.expiresIn * 1000)
-          : undefined,
-      };
-
-      this.authenticate(newToken);
-      return newToken;
-    } catch (err) {
-      // Clear persisted tokens so a stale session is not accidentally restored
-      void this._clearTokens();
-      this._setState(AuthState.unauthenticated());
-      throw AuthError.refreshFailed((err as Error).message);
-    }
+  /** Resolves once all pending storage writes have finished. */
+  async flush(): Promise<void> {
+    await this._writes;
   }
 
   /**
-   * Returns whether biometric authentication is available on this device.
-   * Always returns false in the stub. Wire to react-native-biometrics or expo-local-authentication
-   * for real Face ID / Touch ID / fingerprint support.
-   * TODO(Foundation-future): replace with real platform biometric check
+   * Refreshes the access token. Concurrent calls share one request.
+   *
+   * HTTP 400 and 401 end the session. Other failures keep the stored token.
+   * @throws {@link AuthError}
    */
-  canUseBiometric(): boolean {
-    return false;
+  refresh(): Promise<AuthToken> {
+    if (this._refresh) return this._refresh;
+    const refresh = this._performRefresh(this._epoch).finally(() => {
+      if (this._refresh === refresh) this._refresh = undefined;
+    });
+    this._refresh = refresh;
+    return refresh;
   }
 
-  /**
-   * Authenticates the user with biometrics.
-   * @param _reason - The reason shown to the user in the system prompt.
-   * @returns Promise resolving to true on success, false on failure or cancellation.
-   * Stub always returns false. Wire to react-native-biometrics for real usage.
-   * TODO(Foundation-future): replace with real platform biometric prompt
-   */
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  async authenticateWithBiometric(_reason: string): Promise<boolean> {
-    return false;
-  }
-
-  /**
-   * Attempts to refresh the current auth token.
-   * @returns Promise resolving to true on success, false on failure.
-   */
+  /** Like {@link refresh}, resolving to `false` instead of rejecting. */
   async refreshToken(): Promise<boolean> {
     try {
       await this.refresh();
@@ -213,102 +181,227 @@ export class JWTAuthProvider implements AuthProvider {
     }
   }
 
-  /**
-   * Signs the user out: clears persisted tokens and transitions to
-   * `unauthenticated`.
-   */
-  signOut(): void {
-    void this._clearTokens();
-    this._setState(AuthState.unauthenticated());
+  canUseBiometric(): boolean {
+    try {
+      return this.biometric?.isAvailable() === true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Never rejects: cancellation, failure and errors all resolve to `false`. */
+  async authenticateWithBiometric(reason: string): Promise<boolean> {
+    if (!this.canUseBiometric()) return false;
+    try {
+      return (await this.biometric?.authenticate(reason)) === true;
+    } catch {
+      return false;
+    }
   }
 
   // ---------------------------------------------------------------------------
-  // Restore from storage (call this on app start)
-  // ---------------------------------------------------------------------------
 
-  /**
-   * Restores a previously persisted session from storage.
-   * Should be called once during application start-up.
-   */
-  async restore(): Promise<void> {
-    const accessToken = await this.storage.get(ACCESS_TOKEN_KEY);
-    if (!accessToken) {
+  /** The token to use instead of a refresh result that arrived too late. */
+  private _superseded(): AuthToken {
+    if (!this._token) throw AuthError.cancelled();
+    return this._token;
+  }
+
+  private async _performRefresh(epoch: number): Promise<AuthToken> {
+    await this.restore();
+    if (epoch !== this._epoch) return this._superseded();
+
+    const current = this._token;
+    const config = this.refreshConfig;
+    if (!config || !current?.refreshToken) throw AuthError.refreshNotConfigured();
+
+    this._setState(AuthState.refreshing());
+
+    let response: NetworkResponse | undefined;
+    let failure: (Error & { statusCode?: number; code?: SyzygyErrorCode }) | undefined;
+    try {
+      response = await this.network.execute(refreshRequest(config, current.refreshToken));
+    } catch (error) {
+      failure = error as Error;
+    }
+    if (epoch !== this._epoch) return this._superseded();
+
+    const status = response?.statusCode ?? failure?.statusCode;
+    if (status === 400 || status === 401) {
+      this._token = undefined;
+      const deleted = this._delete();
       this._setState(AuthState.unauthenticated());
-      return;
+      await deleted;
+      throw AuthError.refreshFailed(`HTTP ${status}`, SyzygyErrorCode.unauthenticated, failure);
     }
 
-    const refreshToken = await this.storage.get(REFRESH_TOKEN_KEY);
-    const expiresAtMs = await this.storage.get(EXPIRES_AT_KEY);
+    const token = response?.isSuccess ? parseTokenResponse(response, current) : undefined;
+    if (!token) {
+      this._setState(
+        isExpired(current) ? AuthState.expired(current) : AuthState.authenticated(current),
+      );
+      if (failure) {
+        throw AuthError.refreshFailed(
+          failure.message,
+          failure.code ?? SyzygyErrorCode.unknown,
+          failure,
+        );
+      }
+      if (status !== undefined && !response?.isSuccess) {
+        throw AuthError.refreshFailed(`HTTP ${status}`, SyzygyErrorCode.unknown);
+      }
+      throw AuthError.refreshFailed('Unreadable response', SyzygyErrorCode.decodingFailed);
+    }
 
-    const token: AuthToken = {
-      accessToken,
-      refreshToken,
-      expiresAt:
-        expiresAtMs !== undefined
-          ? createSyzygyTimestamp(expiresAtMs)
-          : extractExpFromJwt(accessToken),
-    };
+    this._token = token;
+    const saved = this._persist(token);
+    this._setState(AuthState.authenticated(token));
+    await saved;
+    return epoch === this._epoch ? token : this._superseded();
+  }
 
-    if (isExpired(token)) {
-      this._setState(AuthState.expired(token));
-    } else {
-      this._setState(AuthState.authenticated(token));
+  private async _load(): Promise<void> {
+    let token = await readToken(this.storage);
+    let fromLegacy = false;
+    if (!token && this.legacyStorage && this._epoch === 0) {
+      token = await readToken(this.legacyStorage);
+      fromLegacy = token !== undefined;
+    }
+    if (!token || this._epoch !== 0) return;
+
+    this._token = token;
+    if (fromLegacy) void this._migrate(token);
+    this._setState(isExpired(token) ? AuthState.expired(token) : AuthState.authenticated(token));
+  }
+
+  private async _migrate(token: AuthToken): Promise<void> {
+    const saved = await this._persist(token);
+    const durable = !(this.storage instanceof SecureStorageProvider) || this.storage.isPersistent;
+    const legacy = this.legacyStorage;
+    if (saved && durable && legacy && legacy !== this.storage) {
+      await this._write(() => removeToken(legacy));
     }
   }
 
-  // ---------------------------------------------------------------------------
-  // Private helpers
-  // ---------------------------------------------------------------------------
+  private _persist(token: AuthToken): Promise<boolean> {
+    return this._write(async () => {
+      await this.storage.set(token.accessToken, ACCESS_TOKEN_KEY);
+      await setOrRemove(this.storage, REFRESH_TOKEN_KEY, token.refreshToken);
+      await setOrRemove(this.storage, EXPIRES_AT_KEY, token.expiresAt?.millisecondsSinceEpoch);
+    });
+  }
+
+  private _delete(): Promise<boolean> {
+    const legacy = this.legacyStorage;
+    if (legacy && legacy !== this.storage) void this._write(() => removeToken(legacy));
+    return this._write(() => removeToken(this.storage));
+  }
+
+  /** Queues a write. Resolves to `false`, after logging, when it fails. */
+  private _write(work: () => Promise<void>): Promise<boolean> {
+    const result = this._writes.then(work).then(
+      () => true,
+      () => {
+        warn(this.logger, '[JWTAuthProvider] Could not update the stored session');
+        return false;
+      },
+    );
+    this._writes = result;
+    return result;
+  }
 
   private _setState(next: AuthState): void {
     this._state = next;
     this._listeners.forEach((l) => l(next));
   }
-
-  private async _persistToken(token: AuthToken): Promise<void> {
-    await this.storage.set(token.accessToken, ACCESS_TOKEN_KEY);
-    if (token.refreshToken) {
-      await this.storage.set(token.refreshToken, REFRESH_TOKEN_KEY);
-    }
-    if (token.expiresAt) {
-      await this.storage.set(token.expiresAt.millisecondsSinceEpoch, EXPIRES_AT_KEY);
-    }
-  }
-
-  private async _clearTokens(): Promise<void> {
-    await this.storage.remove(ACCESS_TOKEN_KEY);
-    await this.storage.remove(REFRESH_TOKEN_KEY);
-    await this.storage.remove(EXPIRES_AT_KEY);
-  }
 }
 
 // ---------------------------------------------------------------------------
-// JWT utilities
+// Helpers
 // ---------------------------------------------------------------------------
 
-/**
- * Decodes the `exp` claim from a JWT access token without verifying the
- * signature.  Returns a timestamp object or `undefined` when decoding fails.
- *
- * @param jwt  A raw JWT string (`header.payload.signature`).
- */
-export function extractExpFromJwt(
-  jwt: string,
-): import('syzygy-foundation-rn').SyzygyTimestamp | undefined {
+async function setOrRemove<T>(
+  storage: StorageProvider,
+  key: StorageKey<T>,
+  value: T | undefined,
+): Promise<void> {
+  if (value === undefined) await storage.remove(key);
+  else await storage.set(value, key);
+}
+
+async function removeToken(storage: StorageProvider): Promise<void> {
+  await storage.remove(ACCESS_TOKEN_KEY);
+  await storage.remove(REFRESH_TOKEN_KEY);
+  await storage.remove(EXPIRES_AT_KEY);
+}
+
+async function readToken(storage: StorageProvider): Promise<AuthToken | undefined> {
+  const accessToken = await storage.get(ACCESS_TOKEN_KEY);
+  if (!accessToken) return undefined;
+  const refreshToken = await storage.get(REFRESH_TOKEN_KEY);
+  let expiresAtMs: unknown;
   try {
-    const parts = jwt.split('.');
-    if (parts.length < 2) return undefined;
+    expiresAtMs = await storage.get(EXPIRES_AT_KEY);
+  } catch {
+    expiresAtMs = undefined;
+  }
+  const millis = typeof expiresAtMs === 'string' ? Number(expiresAtMs) : expiresAtMs;
+  return {
+    accessToken,
+    refreshToken: refreshToken || undefined,
+    expiresAt:
+      typeof millis === 'number' && Number.isFinite(millis)
+        ? createSyzygyTimestamp(millis)
+        : extractExpFromJwt(accessToken),
+  };
+}
 
-    const payload = parts[1];
-    // Node.js / React Native: atob or Buffer
-    const padded = payload + '='.repeat((4 - (payload.length % 4)) % 4);
-    const decoded =
-      typeof atob === 'function' ? atob(padded) : Buffer.from(padded, 'base64').toString('utf8');
+function refreshRequest(config: TokenRefreshConfig, refreshToken: string): NoRedirectRequest {
+  const fields: Record<string, string> = {
+    ...config.extraParameters,
+    grant_type: 'refresh_token',
+    refresh_token: refreshToken,
+  };
+  if (config.clientId !== undefined) fields.client_id = config.clientId;
+  const json = config.encoding === 'json';
+  const body = json
+    ? JSON.stringify(fields)
+    : Object.entries(fields)
+        .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
+        .join('&');
+  const request = createNetworkRequest({
+    url: config.endpoint,
+    method: 'POST',
+    headers: {
+      'Content-Type': json ? 'application/json' : 'application/x-www-form-urlencoded',
+      Accept: 'application/json',
+    },
+    body: utf8Encode(body),
+  });
+  return { ...request, redirect: 'manual' };
+}
 
-    const parsed = JSON.parse(decoded) as { exp?: number };
-    if (typeof parsed.exp !== 'number') return undefined;
-    return createSyzygyTimestamp(parsed.exp * 1000);
+function parseTokenResponse(response: NetworkResponse, current: AuthToken): AuthToken | undefined {
+  let json: Record<string, unknown>;
+  try {
+    const parsed: unknown = JSON.parse(utf8Decode(response.data));
+    if (typeof parsed !== 'object' || parsed === null) return undefined;
+    json = parsed as Record<string, unknown>;
   } catch {
     return undefined;
   }
+  const { access_token: access, refresh_token: refresh, expires_in: expiresIn } = json;
+  if (typeof access !== 'string' || access === '') return undefined;
+
+  const seconds =
+    typeof expiresIn === 'number' || (typeof expiresIn === 'string' && expiresIn.trim() !== '')
+      ? Number(expiresIn)
+      : NaN;
+  return {
+    accessToken: access,
+    refreshToken: typeof refresh === 'string' && refresh !== '' ? refresh : current.refreshToken,
+    expiresAt: Number.isFinite(seconds)
+      ? createSyzygyTimestamp(Date.now() + seconds * 1000)
+      : extractExpFromJwt(access),
+  };
 }
