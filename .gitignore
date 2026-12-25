@@ -73,3 +73,11 @@ vite.config.ts.timestamp-*
 .DS_Store
 .github/.DS_Store
 **/.DS_Store
+
+# Editor, platform and build output
+.idea/
+local.properties
+.swiftpm/
+xcuserdata/
+build/
+.gradle/

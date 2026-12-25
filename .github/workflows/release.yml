@@ -4,17 +4,28 @@ on:
   push:
     tags: ['[0-9]+.[0-9]+.[0-9]+']
 
-permissions:
-  contents: write
-  id-token: write
+permissions: {}
 
 jobs:
-  release:
+  gate:
+    permissions:
+      actions: read
+      contents: read
+    uses: Syzygy-Hub/.github/.github/workflows/ci-gate.yml@main
+    with:
+      sha: ${{ github.sha }}
+      ci_workflow_name: ci.yml
+
+  validate:
+    needs: gate
+    permissions:
+      contents: write
     uses: Syzygy-Hub/.github/.github/workflows/rn-release.yml@main
-    secrets: inherit
+    with:
+      validate_only: true
 
   publish-npm:
-    needs: release
+    needs: validate
     runs-on: ubuntu-latest
     permissions:
       id-token: write
@@ -33,3 +44,9 @@ jobs:
 
       - name: Publish to npm
         run: npm publish --access=public --provenance
+
+  release:
+    needs: publish-npm
+    permissions:
+      contents: write
+    uses: Syzygy-Hub/.github/.github/workflows/rn-release.yml@main

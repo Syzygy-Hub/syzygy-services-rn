@@ -117,4 +117,4 @@ const silent = createSilentNotification({ action: 'sync' });
 
 ## License
 
-MIT
+MIT. Copyright (c) 2026 [Ayush Kumar Sethi](https://github.com/aks5686).
