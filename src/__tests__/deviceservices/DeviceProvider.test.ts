@@ -1,5 +1,8 @@
-import { NodeDeviceProvider } from '../../deviceservices/DeviceProvider';
-import { InMemoryStorageProvider } from '../../persistence/StorageProvider';
+import { createStorageKey, stringStorageCodec } from 'syzygy-foundation-rn';
+
+import { DefaultDeviceProvider } from '../../deviceservices/DeviceProvider';
+import { NodeDeviceProvider } from '../../deviceservices/NodeDeviceProvider';
+import { InMemoryStorageProvider } from '../../testing/InMemoryStorageProvider';
 
 describe('NodeDeviceProvider', () => {
   it('platform is always "rn"', () => {
@@ -79,4 +82,13 @@ describe('NodeDeviceProvider', () => {
     const results = await Promise.all(Array.from({ length: 10 }, () => provider.deviceId));
     expect(new Set(results).size).toBe(1);
   });
+});
+
+it('defaults appVersion and osVersion to unknown and reads a stored raw ID', async () => {
+  const storage = new InMemoryStorageProvider();
+  await storage.set('raw-3.0.0-id', createStorageKey('syzygy.device.uuid', '', stringStorageCodec));
+  const device = new DefaultDeviceProvider({ storage });
+  expect(device.appVersion).toBe('unknown');
+  expect(device.osVersion).toBe('unknown');
+  await expect(device.deviceId).resolves.toBe('raw-3.0.0-id');
 });

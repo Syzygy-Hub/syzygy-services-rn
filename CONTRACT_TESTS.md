@@ -1,118 +1,21 @@
 # Syzygy Services — Contract Tests Reference
 
-This document defines the canonical set of behaviour assertions every Syzygy Services
-implementation must satisfy. It serves as the source of truth for cross-platform contract
-compliance.
+Behaviour this repo's tests cover, by area. Only behaviour with a test is listed. Shared cross-platform
+cases are in `Syzygy-Hub/.github` (`engineering/conformance/services.json`); their IDs appear in brackets.
 
-## How to use this document
+| Area | Test file (`src/__tests__/`) | Covers |
+|------|------------------------------|--------|
+| Auth | `auth/AuthProvider.test.ts` | request format [refresh-form], kept refresh token [refresh-keeps-token], 400/401 [refresh-401], offline, 5xx and unreadable bodies [refresh-offline, refresh-503], single flight [refresh-single-flight], sign-out and authenticate during refresh [refresh-signout], refused redirects, restore, legacy migration, write failures, real server, biometrics, JWT [jwt-base64url] |
+| HTTP | `networking/HttpRules.test.ts`, `NetworkClient.test.ts`, `RetryIntegration.test.ts` | retry rules [retry-*, http-422], Retry-After, error contents, empty bodies, timeouts, cancellation, log redaction; real local server |
+| Authenticated client | `networking/AuthenticatedNetworkClient.test.ts` | host rules [authz-*], 401 handling, expired token, caller header, redirect with Node `fetch`, dispose |
+| Secure storage | `persistence/SecureStorageProvider.test.ts` | round trip, `clear()` keeping the device ID, failures, memory fallback |
+| Test storage | `persistence/StorageProvider.test.ts` | in-memory storage |
+| WebSocket | `websocket/WebSocketProvider.test.ts` | real sockets: handshake failure, send/receive, disconnect [ws-disconnect], reconnect and give-up, single socket, headers, heartbeat, dispose |
+| Remote config | `remoteconfig/RemoteConfigProvider.test.ts` | typed getters [config-types], defaults and removed keys, cache TTL, failed fetch |
+| Push | `pushnotifications/PushProvider.test.ts` | parsing [push-apns, push-fcm], listeners, early tap [push-cold-tap], adapter, token persistence |
+| Redaction | `redaction/Redaction.test.ts` | keys [redact-keys], URLs, nested values, analytics, crash data |
+| Entries | `Entries.test.ts`, `ContractCompliance.test.ts` | no Node imports in main and testing entries, no Hermes-missing globals, contracts |
+| Other | `analytics/`, `crashreporting/`, `deviceservices/`, `filemanagement/` | per-class behaviour |
 
-Each section lists the minimum test cases required per module. Tests marked ✅ are already
-implemented in this repo's test suite; tests marked 🔲 are not yet implemented.
-
----
-
-## Networking
-
-| Test | Status |
-|------|--------|
-| Successful GET request returns 200 body | ✅ |
-| Retries on 5xx responses up to maxRetries | ✅ |
-| Does NOT retry on 4xx responses | ✅ |
-| Retry delays use injected BackoffClock (not real sleep) | ✅ |
-| Recovers on Nth attempt after N-1 failures | ✅ |
-| Logger receives request method, URL, headers (Authorization stripped) | ✅ |
-| Logger receives response status, body size, elapsed time | ✅ |
-| dispose() cancels in-flight requests | ✅ |
-| dispose() is idempotent | ✅ |
-
-## Persistence
-
-| Test | Status |
-|------|--------|
-| Stores and retrieves a value by key | ✅ |
-| Returns undefined for missing key | ✅ |
-| Type mismatch throws descriptive error with key name, stored type, requested type | ✅ |
-| Secure storage stores and retrieves | ✅ |
-
-## Auth
-
-| Test | Status |
-|------|--------|
-| Initial state is unauthenticated | ✅ |
-| setToken() transitions to authenticated | ✅ |
-| clearTokens() transitions to unauthenticated | ✅ |
-| refresh() POSTs to refreshUrl, updates stored tokens | ✅ |
-| refresh() on expired JWT auto-refreshes before request | ✅ |
-| refresh() failure transitions to unauthenticated | ✅ |
-| canUseBiometric() returns false on stub | ✅ |
-| authenticateWithBiometric() returns unauthenticated on stub | ✅ |
-
-## FileManagement
-
-| Test | Status |
-|------|--------|
-| Writes and reads a file | ✅ |
-| Returns null for missing file | ✅ |
-| Deletes a file | ✅ |
-
-## PushNotifications
-
-| Test | Status |
-|------|--------|
-| Registers for notifications without throwing | ✅ |
-| createAlertNotification() creates correct payload | ✅ |
-| createSilentNotification() creates correct payload | ✅ |
-
-## DeviceServices
-
-| Test | Status |
-|------|--------|
-| deviceId() returns consistent UUID across calls | ✅ |
-| deviceId() is stored under key "syzygy.device.uuid" | ✅ |
-
-## RemoteConfig
-
-| Test | Status |
-|------|--------|
-| fetchConfig() returns values | ✅ |
-| Cache hit: second fetch within TTL does not call network | ✅ |
-| Cache miss: fetch after TTL calls network | ✅ |
-
-## Analytics
-
-| Test | Status |
-|------|--------|
-| track() records event | ✅ |
-| Session ID injected into every event | ✅ |
-| reset() regenerates session ID | ✅ |
-
-## CrashReporting
-
-| Test | Status |
-|------|--------|
-| recordCrash() records crash | ✅ |
-| leaveBreadcrumb() records breadcrumb | ✅ |
-| Breadcrumb buffer limited to 20 | ✅ |
-| clearBreadcrumbs() empties buffer | ✅ |
-| Breadcrumbs included in crash record | ✅ |
-
-## WebSocket
-
-| Test | Status |
-|------|--------|
-| Connects successfully | ✅ |
-| Sends and receives text messages | ✅ |
-| onBinaryMessage() callback accessible via interface type | ✅ |
-| simulateBinaryMessage() emits to binary callback | ✅ |
-| dispose() closes connection | ✅ |
-| dispose() is idempotent | ✅ |
-
-## Idempotency Tests
-
-| Module | Scenario | Status |
-|--------|----------|--------|
-| networking | `dispose()` called twice does not throw | ❌ (test not yet implemented) |
-| websocket | `disconnect()` called before `connect()` does not throw | ❌ (test not yet implemented) |
-| websocket | `disconnect()` called twice does not throw | ❌ (test not yet implemented) |
-| auth | `signOut()` called when already signed out does not throw | ❌ (test not yet implemented) |
-| persistence | `clear()` called on empty store does not throw | ❌ (test not yet implemented) |
+Not tested here: behaviour on a device or in Hermes, React Native's own `fetch` and `WebSocket`, and redirect
+handling by native network stacks.

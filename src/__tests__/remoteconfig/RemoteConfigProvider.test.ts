@@ -1,9 +1,8 @@
 import type { NetworkClientProtocol, NetworkRequest, NetworkResponse } from 'syzygy-foundation-rn';
+import { createNetworkResponse } from 'syzygy-foundation-rn';
 
-import {
-  InMemoryRemoteConfigProvider,
-  NetworkRemoteConfigProvider,
-} from '../../remoteconfig/RemoteConfigProvider';
+import { NetworkRemoteConfigProvider } from '../../remoteconfig/RemoteConfigProvider';
+import { InMemoryRemoteConfigProvider } from '../../testing/InMemoryRemoteConfigProvider';
 
 // ---------------------------------------------------------------------------
 // InMemoryRemoteConfigProvider
@@ -259,4 +258,76 @@ describe('NetworkRemoteConfigProvider — cache TTL', () => {
     await provider.fetch(); // cached — should NOT update lastFetchTime
     expect(provider.lastFetchTime).toBe(firstFetchTime);
   });
+});
+
+describe('NetworkRemoteConfigProvider types and failures', () => {
+  const respond = (text: string, statusCode = 200): NetworkClientProtocol => ({
+    execute: async () =>
+      createNetworkResponse({ statusCode, headers: {}, data: new TextEncoder().encode(text) }),
+    dispose: (): void => undefined,
+  });
+
+  it('reads typed values without coercion (config-types)', async () => {
+    const provider = new NetworkRemoteConfigProvider({
+      configUrl: 'u',
+      network: respond('{"n":5,"d":1.5,"b":true,"s":"5","o":{"a":[1]},"z":null}'),
+    });
+    await provider.fetch();
+    expect(provider.getInt('n')).toBe(5);
+    expect(provider.getNumber('d')).toBe(1.5);
+    expect(provider.getBoolean('b')).toBe(true);
+    expect(provider.getInt('s')).toBeUndefined();
+    expect(provider.getInt('d')).toBeUndefined();
+    expect(provider.getString('o', 'x')).toBe('x');
+    expect(provider.getString('z', 'x')).toBe('x');
+    expect(provider.getString('toString', 'x')).toBe('x');
+  });
+
+  it.each([
+    ['[1]', 200],
+    ['null', 200],
+    ['"s"', 200],
+    ['<html>', 200],
+    ['{"n":2}', 500],
+  ])('keeps the previous values for %s (%i)', async (text, statusCode) => {
+    let network = respond('{"n":1}');
+    const provider = new NetworkRemoteConfigProvider({
+      configUrl: 'u',
+      cacheTtlSeconds: 0,
+      network: { execute: (r) => network.execute(r), dispose: (): void => undefined },
+    });
+    await provider.fetch();
+    const at = provider.lastFetchTime;
+    network = respond(text, statusCode);
+    await expect(provider.fetch()).rejects.toThrow();
+    expect(provider.getInt('n')).toBe(1);
+    expect(provider.lastFetchTime).toBe(at);
+  });
+});
+
+it('holds exactly the defaults plus the latest response', async () => {
+  let body = '{"a":1,"b":2,"c":null}';
+  const provider = new NetworkRemoteConfigProvider({
+    configUrl: 'u',
+    cacheTtlSeconds: 0,
+    defaults: { b: 20, c: 30 },
+    network: {
+      execute: async () =>
+        createNetworkResponse({
+          statusCode: 200,
+          headers: {},
+          data: new TextEncoder().encode(body),
+        }),
+      dispose: (): void => undefined,
+    },
+  });
+  await provider.fetch();
+  expect([provider.getInt('a'), provider.getInt('b'), provider.getInt('c')]).toEqual([1, 2, 30]);
+  body = '{}';
+  await provider.fetch();
+  expect([provider.getInt('a'), provider.getInt('b'), provider.getInt('c')]).toEqual([
+    undefined,
+    20,
+    30,
+  ]);
 });

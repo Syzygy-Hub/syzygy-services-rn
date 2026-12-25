@@ -1,7 +1,14 @@
 export * from './networking/NetworkClient';
-export * from './persistence/StorageProvider';
+export * from './networking/AuthenticatedNetworkClient';
+export * from './persistence/SecureStorageProvider';
 export * from './auth/AuthProvider';
+export * from './auth/AuthError';
+export * from './auth/BiometricAuthenticator';
+export * from './auth/jwt';
+export * from './redaction/Redaction';
+export { utf8Decode, utf8Encode } from './internal/encoding';
 export * from './filemanagement/FileProvider';
+export * from './pushnotifications/NotificationPayload';
 export * from './pushnotifications/PushProvider';
 export * from './deviceservices/DeviceProvider';
 export * from './remoteconfig/RemoteConfigProvider';

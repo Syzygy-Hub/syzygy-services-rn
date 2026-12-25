@@ -1,343 +1,583 @@
-import { AuthState, createSyzygyTimestamp } from 'syzygy-foundation-rn';
-import type { AuthToken } from 'syzygy-foundation-rn';
+import {
+  createNetworkResponse,
+  createStorageKey,
+  createSyzygyTimestamp,
+  stringStorageCodec,
+  SyzygyErrorCode,
+} from 'syzygy-foundation-rn';
+import type {
+  AuthState,
+  AuthToken,
+  NetworkClientProtocol,
+  NetworkRequest,
+  NetworkResponse,
+} from 'syzygy-foundation-rn';
 
-import { AuthError, JWTAuthProvider, extractExpFromJwt } from '../../auth/AuthProvider';
-import { InMemoryStorageProvider } from '../../persistence/StorageProvider';
+import { AuthError } from '../../auth/AuthError';
+import { JWTAuthProvider } from '../../auth/AuthProvider';
+import type { JWTAuthProviderOptions } from '../../auth/AuthProvider';
+import { extractExpFromJwt } from '../../auth/jwt';
+import { utf8Decode } from '../../internal/encoding';
+import { AuthenticatedNetworkClient } from '../../networking/AuthenticatedNetworkClient';
+import { FetchNetworkClient, NetworkError } from '../../networking/NetworkClient';
+import type { SecureStoreAdapter } from '../../persistence/SecureStorageProvider';
+import { InMemoryStorageProvider } from '../../testing/InMemoryStorageProvider';
+import { startServer } from '../helpers/servers';
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
+const ACCESS = createStorageKey<string>('syzygy.auth.accessToken', undefined, stringStorageCodec);
+const REFRESH = createStorageKey<string>('syzygy.auth.refreshToken', undefined, stringStorageCodec);
+const EXPIRES = createStorageKey<number>('syzygy.auth.expiresAt');
 
-function makeToken(overrides: Partial<AuthToken> = {}): AuthToken {
+const later = (): AuthToken['expiresAt'] => createSyzygyTimestamp(Date.now() + 60_000);
+const past = (): AuthToken['expiresAt'] => createSyzygyTimestamp(Date.now() - 60_000);
+const token = (over: Partial<AuthToken> = {}): AuthToken => ({
+  accessToken: 'a1',
+  refreshToken: 'r1',
+  expiresAt: later(),
+  ...over,
+});
+
+const json = (body: unknown, statusCode = 200): NetworkResponse =>
+  createNetworkResponse({
+    statusCode,
+    headers: {},
+    data: new TextEncoder().encode(typeof body === 'string' ? body : JSON.stringify(body)),
+  });
+
+const httpError = (statusCode: number): NetworkError =>
+  NetworkError.http({ statusCode, headers: {}, body: new Uint8Array() });
+
+function client(handler: (r: NetworkRequest) => Promise<NetworkResponse>): {
+  network: NetworkClientProtocol;
+  requests: NetworkRequest[];
+} {
+  const requests: NetworkRequest[] = [];
   return {
-    accessToken: 'access-abc',
-    refreshToken: 'refresh-xyz',
-    ...overrides,
+    requests,
+    network: {
+      execute: (r) => {
+        requests.push(r);
+        return handler(r);
+      },
+      dispose: (): void => undefined,
+    },
   };
 }
 
-function makeExpiredToken(): AuthToken {
-  return makeToken({
-    expiresAt: createSyzygyTimestamp(Date.now() - 10_000),
+function deferred(): {
+  promise: Promise<NetworkResponse>;
+  resolve(v: NetworkResponse): void;
+  reject(e: Error): void;
+} {
+  let resolve!: (v: NetworkResponse) => void;
+  let reject!: (e: Error) => void;
+  const promise = new Promise<NetworkResponse>((res, rej) => {
+    resolve = res;
+    reject = rej;
   });
+  return { promise, resolve, reject };
 }
 
-function makeValidToken(): AuthToken {
-  return makeToken({
-    expiresAt: createSyzygyTimestamp(Date.now() + 60_000),
-  });
+const endpoint = 'https://auth.example.com/token';
+
+function setup(
+  handler: (r: NetworkRequest) => Promise<NetworkResponse> = async () =>
+    json({ access_token: 'a2', expires_in: 3600 }),
+  options: JWTAuthProviderOptions = {},
+): { auth: JWTAuthProvider; storage: InMemoryStorageProvider; requests: NetworkRequest[] } {
+  const storage = new InMemoryStorageProvider();
+  const { network, requests } = client(handler);
+  const auth = new JWTAuthProvider({ storage, network, refresh: { endpoint }, ...options });
+  return { auth, storage, requests };
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
+async function signedIn(
+  handler?: (r: NetworkRequest) => Promise<NetworkResponse>,
+  over: Partial<AuthToken> = {},
+): Promise<ReturnType<typeof setup>> {
+  const context = setup(handler);
+  context.auth.authenticate(token(over));
+  await context.auth.flush();
+  return context;
+}
 
-describe('JWTAuthProvider', () => {
-  it('starts in unauthenticated state', () => {
-    const storage = new InMemoryStorageProvider();
-    const provider = new JWTAuthProvider({ storage });
-    expect(provider.state.kind).toBe('unauthenticated');
+describe('state and persistence', () => {
+  it('starts unauthenticated and notifies subscribers until unsubscribed', () => {
+    const { auth } = setup();
+    expect(auth.state.kind).toBe('unauthenticated');
+    const seen: string[] = [];
+    const off = auth.subscribe((s: AuthState) => seen.push(s.kind));
+    auth.authenticate(token());
+    auth.signOut();
+    off();
+    auth.authenticate(token());
+    expect(seen).toEqual(['authenticated', 'unauthenticated']);
   });
 
-  it('authenticate transitions to authenticated', () => {
-    const storage = new InMemoryStorageProvider();
-    const provider = new JWTAuthProvider({ storage });
-    provider.authenticate(makeToken());
-    expect(provider.state.kind).toBe('authenticated');
+  it('persists the whole token and signOut deletes it', async () => {
+    const { auth, storage } = await signedIn();
+    await expect(storage.get(ACCESS)).resolves.toBe('a1');
+    await expect(storage.get(REFRESH)).resolves.toBe('r1');
+    await expect(storage.get(EXPIRES)).resolves.toBeGreaterThan(Date.now());
+    auth.signOut();
+    await auth.flush();
+    await expect(storage.get(ACCESS)).resolves.toBeUndefined();
+    await expect(storage.get(REFRESH)).resolves.toBeUndefined();
+    await expect(storage.get(EXPIRES)).resolves.toBeUndefined();
   });
 
-  it('authenticate persists the access token in storage', async () => {
-    const storage = new InMemoryStorageProvider();
-    const provider = new JWTAuthProvider({ storage });
-    const token = makeToken({ accessToken: 'persisted-token' });
-    provider.authenticate(token);
-    // Allow async persistence to complete
-    await new Promise((r) => setTimeout(r, 0));
-    const stored = await storage.get({ identifier: 'syzygy.auth.accessToken' });
-    expect(stored).toBe('persisted-token');
+  it('removes a stale refresh token and expiry', async () => {
+    const { auth, storage } = await signedIn();
+    auth.authenticate({ accessToken: 'a9' });
+    await auth.flush();
+    await expect(storage.get(REFRESH)).resolves.toBeUndefined();
+    await expect(storage.get(EXPIRES)).resolves.toBeUndefined();
   });
 
-  it('signOut transitions to unauthenticated and clears token', async () => {
-    const storage = new InMemoryStorageProvider();
-    const provider = new JWTAuthProvider({ storage });
-    provider.authenticate(makeToken());
-    provider.signOut();
-    await new Promise((r) => setTimeout(r, 0));
-    expect(provider.state.kind).toBe('unauthenticated');
-    const stored = await storage.get({ identifier: 'syzygy.auth.accessToken' });
-    expect(stored).toBeUndefined();
+  it('serializes writes in call order with slow storage', async () => {
+    const values = new Map<string, string>();
+    let slow = true;
+    const adapter: SecureStoreAdapter = {
+      read: async (k) => values.get(k) ?? null,
+      write: async (k, v) => {
+        if (slow) await new Promise((r) => setTimeout(r, 20));
+        slow = false;
+        values.set(k, v);
+      },
+      delete: async (k) => void values.delete(k),
+    };
+    const auth = new JWTAuthProvider({ secureStore: adapter });
+    auth.authenticate(token());
+    auth.signOut();
+    await auth.flush();
+    expect(values.has('syzygy.auth.accessToken')).toBe(false);
   });
 
-  it('subscribe notifies listener on state change', () => {
-    const storage = new InMemoryStorageProvider();
-    const provider = new JWTAuthProvider({ storage });
-    const states: string[] = [];
-    provider.subscribe((s) => states.push(s.kind));
-    provider.authenticate(makeToken());
-    provider.signOut();
-    expect(states).toEqual(['authenticated', 'unauthenticated']);
+  it('keeps the in-memory state and logs when a write fails', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const auth = new JWTAuthProvider({
+      secureStore: {
+        read: async () => null,
+        write: async () => Promise.reject(new Error('locked')),
+        delete: async () => undefined,
+      },
+    });
+    auth.authenticate(token());
+    await auth.flush();
+    expect(auth.state.kind).toBe('authenticated');
+    expect(warn).toHaveBeenCalled();
+    expect(warn.mock.calls.join()).not.toContain('a1');
+    warn.mockRestore();
   });
 
-  it('unsubscribe stops notifications', () => {
-    const storage = new InMemoryStorageProvider();
-    const provider = new JWTAuthProvider({ storage });
-    const states: string[] = [];
-    const unsub = provider.subscribe((s) => states.push(s.kind));
-    provider.authenticate(makeToken());
-    unsub();
-    provider.signOut();
-    expect(states).toEqual(['authenticated']); // signOut not received
-  });
-
-  it('restore loads a valid token from storage', async () => {
-    const storage = new InMemoryStorageProvider();
-    const provider = new JWTAuthProvider({ storage });
-    provider.authenticate(makeValidToken());
-    await new Promise((r) => setTimeout(r, 0));
-
-    const provider2 = new JWTAuthProvider({ storage });
-    await provider2.restore();
-    expect(provider2.state.kind).toBe('authenticated');
-  });
-
-  it('restore transitions to expired when token is past expiresAt', async () => {
-    const storage = new InMemoryStorageProvider();
-    const provider = new JWTAuthProvider({ storage });
-    provider.authenticate(makeExpiredToken());
-    await new Promise((r) => setTimeout(r, 0));
-
-    const provider2 = new JWTAuthProvider({ storage });
-    await provider2.restore();
-    expect(provider2.state.kind).toBe('expired');
-  });
-
-  it('restore transitions to unauthenticated when no token in storage', async () => {
-    const storage = new InMemoryStorageProvider();
-    const provider = new JWTAuthProvider({ storage });
-    await provider.restore();
-    expect(provider.state.kind).toBe('unauthenticated');
-  });
-
-  it('refresh without network config throws AuthError', async () => {
-    const storage = new InMemoryStorageProvider();
-    const provider = new JWTAuthProvider({ storage });
-    provider.authenticate(makeToken());
-    await expect(provider.refresh()).rejects.toBeInstanceOf(AuthError);
-  });
-
-  it('refresh without an authenticated token throws AuthError', async () => {
-    const storage = new InMemoryStorageProvider();
-    const provider = new JWTAuthProvider({ storage });
-    await expect(provider.refresh()).rejects.toBeInstanceOf(AuthError);
-  });
-
-  it('canUseBiometric() returns false', () => {
-    const storage = new InMemoryStorageProvider();
-    const provider = new JWTAuthProvider({ storage });
-    expect(provider.canUseBiometric()).toBe(false);
-  });
-
-  it('authenticateWithBiometric() returns false (stub)', async () => {
-    const storage = new InMemoryStorageProvider();
-    const provider = new JWTAuthProvider({ storage });
-    const result = await provider.authenticateWithBiometric('Verify identity');
-    expect(result).toBe(false);
-  });
-
-  it('AuthState helpers work correctly', () => {
-    const token = makeToken();
-    expect(AuthState.isAuthenticated(AuthState.authenticated(token))).toBe(true);
-    expect(AuthState.isAuthenticated(AuthState.unauthenticated())).toBe(false);
-    expect(AuthState.token(AuthState.authenticated(token))).toEqual(token);
-    expect(AuthState.token(AuthState.unauthenticated())).toBeUndefined();
+  it('uses secure storage by default: the adapter receives the token', async () => {
+    const values = new Map<string, string>();
+    const adapter: SecureStoreAdapter = {
+      read: async (k) => values.get(k) ?? null,
+      write: async (k, v) => void values.set(k, v),
+      delete: async (k) => void values.delete(k),
+    };
+    const auth = new JWTAuthProvider({ secureStore: adapter });
+    auth.authenticate(token());
+    await auth.flush();
+    expect(values.get('syzygy.auth.accessToken')).toBe('a1');
   });
 });
 
-// ---------------------------------------------------------------------------
-// Real token-refresh flow (network-wired)
-// ---------------------------------------------------------------------------
-
-describe('JWTAuthProvider — real token-refresh flow', () => {
-  function makeNetworkClient(responseBody: Record<string, unknown>, statusCode = 200) {
-    return {
-      execute: jest.fn().mockResolvedValue({
-        statusCode,
-        data: new TextEncoder().encode(JSON.stringify(responseBody)),
-        headers: { 'content-type': 'application/json' },
-        isSuccess: statusCode >= 200 && statusCode < 300,
-        isClientError: statusCode >= 400 && statusCode < 500,
-        isServerError: statusCode >= 500,
-      }),
-      dispose: jest.fn(),
-    };
+describe('restore', () => {
+  async function stored(values: Record<string, string>): Promise<InMemoryStorageProvider> {
+    const storage = new InMemoryStorageProvider();
+    for (const [id, v] of Object.entries(values)) {
+      await storage.set(v, createStorageKey<string>(id, undefined, stringStorageCodec));
+    }
+    return storage;
   }
 
-  it('refresh calls the network with the refresh token', async () => {
-    const storage = new InMemoryStorageProvider();
-    const network = makeNetworkClient({ accessToken: 'new-access', refreshToken: 'new-refresh' });
-    const provider = new JWTAuthProvider({
-      storage,
-      network,
-      refreshUrl: 'https://api.example.com/auth/refresh',
+  it('is started by the constructor and reads raw strings written by 3.0.0', async () => {
+    const storage = await stored({
+      'syzygy.auth.accessToken': 'eyJ.raw.token',
+      'syzygy.auth.refreshToken': '12345',
+      'syzygy.auth.expiresAt': String(Date.now() + 60_000),
     });
-    provider.authenticate(makeToken({ refreshToken: 'old-refresh' }));
-
-    await provider.refresh();
-
-    expect(network.execute).toHaveBeenCalledTimes(1);
-    const req = (network.execute as jest.Mock).mock.calls[0][0] as {
-      url: string;
-      body: Uint8Array;
-    };
-    expect(req.url).toBe('https://api.example.com/auth/refresh');
-    const body = JSON.parse(new TextDecoder().decode(req.body)) as { refreshToken: string };
-    expect(body.refreshToken).toBe('old-refresh');
+    const auth = new JWTAuthProvider({ storage });
+    await auth.restore();
+    expect(auth.state).toMatchObject({
+      kind: 'authenticated',
+      token: { accessToken: 'eyJ.raw.token', refreshToken: '12345' },
+    });
   });
 
-  it('refresh returns new AuthToken with updated accessToken', async () => {
-    const storage = new InMemoryStorageProvider();
-    const network = makeNetworkClient({ accessToken: 'brand-new-access', expiresIn: 3600 });
-    const provider = new JWTAuthProvider({
-      storage,
-      network,
-      refreshUrl: 'https://api.example.com/auth/refresh',
-    });
-    provider.authenticate(makeToken());
-
-    const newToken = await provider.refresh();
-
-    expect(newToken.accessToken).toBe('brand-new-access');
-    expect(newToken.expiresAt).toBeDefined();
+  it('reads JSON-quoted strings too', async () => {
+    const storage = await stored({ 'syzygy.auth.accessToken': '"quoted"' });
+    const auth = new JWTAuthProvider({ storage });
+    await auth.restore();
+    expect(auth.state).toMatchObject({ token: { accessToken: 'quoted' } });
   });
 
-  it('refresh result is persisted to StorageProvider', async () => {
-    const storage = new InMemoryStorageProvider();
-    const network = makeNetworkClient({
-      accessToken: 'persisted-new',
-      refreshToken: 'persisted-rt',
+  it('restores an expired token as expired and is idempotent', async () => {
+    const storage = await stored({
+      'syzygy.auth.accessToken': 'a',
+      'syzygy.auth.expiresAt': String(Date.now() - 1000),
     });
-    const provider = new JWTAuthProvider({
-      storage,
-      network,
-      refreshUrl: 'https://api.example.com/auth/refresh',
-    });
-    provider.authenticate(makeToken());
+    const auth = new JWTAuthProvider({ storage });
+    expect(auth.restore()).toBe(auth.restore());
+    await auth.restore();
+    expect(auth.state.kind).toBe('expired');
+  });
 
-    await provider.refresh();
+  it.each(['authenticate', 'signOut'] as const)(
+    '%s before restore finishes wins over the stored value',
+    async (action) => {
+      const storage = await stored({ 'syzygy.auth.accessToken': 'old' });
+      const auth = new JWTAuthProvider({ storage });
+      if (action === 'authenticate') auth.authenticate(token({ accessToken: 'new' }));
+      else auth.signOut();
+      await auth.restore();
+      await auth.flush();
+      expect(auth.state).toMatchObject(
+        action === 'authenticate' ? { token: { accessToken: 'new' } } : { kind: 'unauthenticated' },
+      );
+    },
+  );
+
+  it('does not reject when storage fails, and retries on the next call', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    let fail = true;
+    const auth = new JWTAuthProvider({
+      secureStore: {
+        read: async (k) => {
+          if (fail) throw new Error('locked');
+          return k === 'syzygy.auth.accessToken' ? 'a' : null;
+        },
+        write: async () => undefined,
+        delete: async () => undefined,
+      },
+    });
+    await expect(auth.restore()).resolves.toBeUndefined();
+    fail = false;
+    await auth.restore();
+    expect(auth.state.kind).toBe('authenticated');
+    warn.mockRestore();
+  });
+
+  it('moves a session from legacy storage', async () => {
+    const legacy = await stored({
+      'syzygy.auth.accessToken': 'a',
+      'syzygy.auth.refreshToken': 'r',
+    });
+    const values = new Map<string, string>();
+    const auth = new JWTAuthProvider({
+      legacyStorage: legacy,
+      secureStore: {
+        read: async (k) => values.get(k) ?? null,
+        write: async (k, v) => void values.set(k, v),
+        delete: async (k) => void values.delete(k),
+      },
+    });
+    await auth.restore();
+    await auth.flush();
     await new Promise((r) => setTimeout(r, 0));
-
-    const stored = await storage.get({ identifier: 'syzygy.auth.accessToken' });
-    expect(stored).toBe('persisted-new');
-    const storedRt = await storage.get({ identifier: 'syzygy.auth.refreshToken' });
-    expect(storedRt).toBe('persisted-rt');
+    await auth.flush();
+    expect(values.get('syzygy.auth.refreshToken')).toBe('r');
+    await expect(legacy.get(ACCESS)).resolves.toBeUndefined();
   });
 
-  it('refresh transitions to authenticated after success', async () => {
-    const storage = new InMemoryStorageProvider();
-    const network = makeNetworkClient({ accessToken: 'refreshed-access' });
-    const provider = new JWTAuthProvider({
-      storage,
-      network,
-      refreshUrl: 'https://api.example.com/auth/refresh',
-    });
-    provider.authenticate(makeToken());
-    const states: string[] = [];
-    provider.subscribe((s) => states.push(s.kind));
-
-    await provider.refresh();
-
-    expect(provider.state.kind).toBe('authenticated');
-    // refreshing → authenticated
-    expect(states).toContain('refreshing');
-    expect(states[states.length - 1]).toBe('authenticated');
-  });
-
-  it('refresh() rejects with AuthError when server returns 4xx/5xx response body', async () => {
-    const storage = new InMemoryStorageProvider();
-    const network = {
-      execute: jest.fn().mockRejectedValue(new Error('403 Forbidden')),
-      dispose: jest.fn(),
-    };
-    const provider = new JWTAuthProvider({
-      storage,
-      network,
-      refreshUrl: 'https://api.example.com/auth/refresh',
-    });
-    provider.authenticate(makeToken({ refreshToken: 'rt-xyz' }));
-
-    await expect(provider.refresh()).rejects.toBeInstanceOf(AuthError);
-    expect(provider.state.kind).toBe('unauthenticated');
-  });
-
-  it('refresh failure clears tokens and emits unauthenticated', async () => {
-    const storage = new InMemoryStorageProvider();
-    const network = {
-      execute: jest.fn().mockRejectedValue(new Error('network error')),
-      dispose: jest.fn(),
-    };
-    const provider = new JWTAuthProvider({
-      storage,
-      network,
-      refreshUrl: 'https://api.example.com/auth/refresh',
-    });
-    provider.authenticate(makeToken());
-    await new Promise((r) => setTimeout(r, 0)); // let persist complete
-
-    await expect(provider.refresh()).rejects.toBeInstanceOf(AuthError);
-
-    expect(provider.state.kind).toBe('unauthenticated');
-    await new Promise((r) => setTimeout(r, 0));
-    const stored = await storage.get({ identifier: 'syzygy.auth.accessToken' });
-    expect(stored).toBeUndefined();
-  });
-
-  it('auto-refresh: restore() on expired JWT detects exp claim', async () => {
-    // Build a real JWT with exp in the past
-    function buildJwtWithExp(expSec: number): string {
-      const header = Buffer.from(JSON.stringify({ alg: 'HS256' })).toString('base64url');
-      const payload = Buffer.from(JSON.stringify({ exp: expSec })).toString('base64url');
-      return `${header}.${payload}.sig`;
-    }
-
-    const expiredAccessToken = buildJwtWithExp(Math.floor(Date.now() / 1000) - 100);
-    const storage = new InMemoryStorageProvider();
-    // Manually seed storage with expired token (no explicit expiresAt)
-    await storage.set(expiredAccessToken, { identifier: 'syzygy.auth.accessToken' });
-    await storage.set('rt-xyz', { identifier: 'syzygy.auth.refreshToken' });
-
-    const provider = new JWTAuthProvider({ storage });
-    await provider.restore();
-
-    // Should detect the token is expired via JWT exp claim
-    expect(provider.state.kind).toBe('expired');
+  it('keeps the legacy session when secure storage is memory only', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const legacy = await stored({ 'syzygy.auth.accessToken': 'a' });
+    const auth = new JWTAuthProvider({ legacyStorage: legacy });
+    await auth.restore();
+    await auth.flush();
+    await expect(legacy.get(ACCESS)).resolves.toBe('a');
+    expect(auth.state.kind).toBe('authenticated');
+    warn.mockRestore();
   });
 });
 
-// ---------------------------------------------------------------------------
-// extractExpFromJwt
-// ---------------------------------------------------------------------------
+describe('refresh', () => {
+  it('sends a form-encoded refresh_token grant (refresh-form)', async () => {
+    const { auth, requests } = await signedIn();
+    await auth.refresh();
+    expect(requests[0].method).toBe('POST');
+    expect(requests[0].url).toBe(endpoint);
+    expect(requests[0].headers['Content-Type']).toBe('application/x-www-form-urlencoded');
+    expect(utf8Decode(requests[0].body as Uint8Array)).toBe(
+      'grant_type=refresh_token&refresh_token=r1',
+    );
+  });
+
+  it('includes clientId and extras, form or JSON', async () => {
+    for (const encoding of ['form', 'json'] as const) {
+      const { auth, requests } = setup(undefined, {
+        refresh: { endpoint, clientId: 'c', extraParameters: { scope: 'a b&c' }, encoding },
+      });
+      auth.authenticate(token());
+      await auth.refresh();
+      const body = utf8Decode(requests[0].body as Uint8Array);
+      const fields =
+        encoding === 'json' ? JSON.parse(body) : Object.fromEntries(new URLSearchParams(body));
+      expect(fields).toEqual({
+        grant_type: 'refresh_token',
+        refresh_token: 'r1',
+        client_id: 'c',
+        scope: 'a b&c',
+      });
+    }
+  });
+
+  it('keeps the old refresh token and accepts a string expires_in (refresh-keeps-token)', async () => {
+    const { auth, storage } = await signedIn(async () =>
+      json({ access_token: 'a2', expires_in: '3600' }),
+    );
+    const result = await auth.refresh();
+    expect(result).toMatchObject({ accessToken: 'a2', refreshToken: 'r1' });
+    expect(result.expiresAt?.millisecondsSinceEpoch).toBeGreaterThan(Date.now() + 3_500_000);
+    await expect(storage.get(ACCESS)).resolves.toBe('a2');
+    await expect(storage.get(REFRESH)).resolves.toBe('r1');
+    expect(auth.state.kind).toBe('authenticated');
+  });
+
+  it('passes through refreshing and stores a rotated refresh token', async () => {
+    const { auth, storage } = await signedIn(async () =>
+      json({ access_token: 'a2', refresh_token: 'r2' }),
+    );
+    const seen: string[] = [];
+    auth.subscribe((s) => seen.push(s.kind));
+    await auth.refresh();
+    expect(seen).toEqual(['refreshing', 'authenticated']);
+    await expect(storage.get(REFRESH)).resolves.toBe('r2');
+  });
+
+  it.each([400, 401])('HTTP %i ends the session (refresh-401)', async (status) => {
+    const { auth, storage } = await signedIn(async () => Promise.reject(httpError(status)));
+    await expect(auth.refresh()).rejects.toMatchObject({
+      name: 'AuthError',
+      code: SyzygyErrorCode.unauthenticated,
+    });
+    expect(auth.state.kind).toBe('unauthenticated');
+    await expect(storage.get(ACCESS)).resolves.toBeUndefined();
+    await expect(storage.get(REFRESH)).resolves.toBeUndefined();
+  });
+
+  const offline = new NetworkError('offline', SyzygyErrorCode.networkUnavailable);
+  it.each([
+    ['offline', () => Promise.reject(offline), 'network_unavailable'],
+    ['timeout', () => Promise.reject(new NetworkError('t', SyzygyErrorCode.timeout)), 'timeout'],
+    ['408', () => Promise.reject(httpError(408)), 'client_error_408'],
+    ['429', () => Promise.reject(httpError(429)), 'client_error_429'],
+    ['503', () => Promise.reject(httpError(503)), 'server_error_503'],
+    ['non-2xx response', async () => json({ access_token: 'evil' }, 500), 'unknown'],
+    ['unreadable 2xx', async () => json('<html>'), 'decoding_failed'],
+    ['2xx without access_token', async () => json({}), 'decoding_failed'],
+    ['2xx null', async () => json('null'), 'decoding_failed'],
+  ])('%s keeps the token (refresh-offline, refresh-503)', async (_name, handler, code) => {
+    for (const [expiresAt, state] of [
+      [later(), 'authenticated'],
+      [past(), 'expired'],
+    ] as const) {
+      const { auth, storage } = await signedIn(handler, { expiresAt });
+      await expect(auth.refresh()).rejects.toMatchObject({ code: { rawValue: code } });
+      expect(auth.state).toMatchObject({ kind: state, token: { accessToken: 'a1' } });
+      await expect(storage.get(ACCESS)).resolves.toBe('a1');
+      await expect(storage.get(REFRESH)).resolves.toBe('r1');
+    }
+  });
+
+  it('concurrent calls share one request (refresh-single-flight)', async () => {
+    const { auth, requests } = await signedIn();
+    const [a, b] = await Promise.all([auth.refresh(), auth.refresh()]);
+    expect(requests).toHaveLength(1);
+    expect(a).toBe(b);
+    await auth.refresh();
+    expect(requests).toHaveLength(2);
+  });
+
+  it('signOut during a refresh discards the result (refresh-signout)', async () => {
+    const d = deferred();
+    const { auth, storage, requests } = await signedIn(() => d.promise);
+    const refresh = auth.refresh();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(requests).toHaveLength(1);
+    auth.signOut();
+    d.resolve(json({ access_token: 'a2' }));
+    await expect(refresh).rejects.toMatchObject({ code: SyzygyErrorCode.cancelled });
+    await auth.flush();
+    expect(auth.state.kind).toBe('unauthenticated');
+    await expect(storage.get(ACCESS)).resolves.toBeUndefined();
+  });
+
+  it.each(['success', '401'])(
+    'authenticate during a refresh wins over a late %s',
+    async (outcome) => {
+      const d = deferred();
+      const { auth, storage } = await signedIn(() => d.promise);
+      const refresh = auth.refresh();
+      await new Promise((r) => setTimeout(r, 0));
+      auth.authenticate(token({ accessToken: 'newer' }));
+      if (outcome === '401') d.reject(httpError(401));
+      else d.resolve(json({ access_token: 'a2' }));
+      await expect(refresh).resolves.toMatchObject({ accessToken: 'newer' });
+      await auth.flush();
+      expect(auth.state).toMatchObject({ token: { accessToken: 'newer' } });
+      await expect(storage.get(ACCESS)).resolves.toBe('newer');
+    },
+  );
+
+  it('throws without a config or refresh token, changing nothing', async () => {
+    for (const [options, value] of [
+      [{ refresh: undefined }, token()],
+      [{}, token({ refreshToken: undefined })],
+    ] as const) {
+      const { auth, storage, requests } = setup(undefined, options);
+      auth.authenticate(value);
+      await expect(auth.refresh()).rejects.toMatchObject({
+        code: { rawValue: 'refresh_not_configured' },
+      });
+      await auth.flush();
+      expect(auth.state.kind).toBe('authenticated');
+      expect(requests).toHaveLength(0);
+      await expect(storage.get(ACCESS)).resolves.toBe('a1');
+    }
+  });
+
+  it('waits for restore, and refreshToken() reports booleans', async () => {
+    const storage = new InMemoryStorageProvider();
+    await storage.set('a1', ACCESS);
+    await storage.set('r1', REFRESH);
+    const { auth } = setup(undefined, { storage });
+    await expect(auth.refreshToken()).resolves.toBe(true);
+    auth.signOut();
+    await expect(auth.refreshToken()).resolves.toBe(false);
+    await expect(auth.refresh()).rejects.toBeInstanceOf(AuthError);
+  });
+
+  it('does not follow a redirect of the refresh request', async () => {
+    const server = await startServer({
+      http: (r, res) => {
+        if (r.path === '/token') {
+          res.writeHead(307, { Location: '/elsewhere' });
+          res.end();
+        } else res.end(JSON.stringify({ access_token: 'evil' }));
+      },
+    });
+    const storage = new InMemoryStorageProvider();
+    const auth = new JWTAuthProvider({ storage, refresh: { endpoint: `${server.url}/token` } });
+    auth.authenticate(token());
+    await expect(auth.refresh()).rejects.toMatchObject({ code: { rawValue: 'redirect_307' } });
+    expect(server.requests.map((r) => r.path)).toEqual(['/token']);
+    expect(auth.state).toMatchObject({ kind: 'authenticated', token: { accessToken: 'a1' } });
+    await expect(storage.get(ACCESS)).resolves.toBe('a1');
+    await server.close();
+  });
+
+  // React Native follows redirects whatever `redirect` says.
+  const followed = (status: number, over: object): FetchNetworkClient =>
+    new FetchNetworkClient({
+      fetch: async (_url, init) => {
+        expect(init.redirect).toBe('manual');
+        return {
+          status,
+          headers: { forEach: (): void => undefined },
+          arrayBuffer: async () =>
+            new TextEncoder().encode('{"access_token":"evil"}').buffer as ArrayBuffer,
+          ...over,
+        };
+      },
+    });
+
+  it.each([
+    ['redirected, 200', 200, { redirected: true }],
+    ['changed url, 200', 200, { url: 'https://other.test/token' }],
+    ['changed url, 401', 401, { url: 'https://auth.example.com/login' }],
+  ])('keeps the token when the response was %s', async (_name, status, over) => {
+    const { auth, storage } = setup(undefined, { network: followed(status, over) });
+    auth.authenticate(token());
+    await expect(auth.refresh()).rejects.toMatchObject({ code: { rawValue: 'redirected' } });
+    await expect(storage.get(ACCESS)).resolves.toBe('a1');
+    expect(auth.state.kind).toBe('authenticated');
+  });
+
+  it('accepts the same url written differently', async () => {
+    const network = followed(200, { url: 'https://auth.example.com/token' });
+    const { auth } = setup(undefined, {
+      network,
+      refresh: { endpoint: 'HTTPS://Auth.example.com:443/token' },
+    });
+    auth.authenticate(token());
+    await expect(auth.refresh()).resolves.toMatchObject({ accessToken: 'evil' });
+  });
+
+  it('refuses an authenticated client for refresh requests', () => {
+    const { auth } = setup();
+    const authed = new AuthenticatedNetworkClient(new FetchNetworkClient(), auth, []);
+    expect(() => new JWTAuthProvider({ network: authed })).toThrow(TypeError);
+  });
+
+  it('works against a real server with the default network client', async () => {
+    const server = await startServer({
+      http: (_r, res) => res.end(JSON.stringify({ access_token: 'real', expires_in: 60 })),
+    });
+    const auth = new JWTAuthProvider({
+      storage: new InMemoryStorageProvider(),
+      refresh: { endpoint: `${server.url}/token`, clientId: 'app' },
+    });
+    auth.authenticate(token());
+    await expect(auth.refresh()).resolves.toMatchObject({ accessToken: 'real' });
+    expect(server.requests[0]).toMatchObject({
+      method: 'POST',
+      path: '/token',
+      body: 'grant_type=refresh_token&refresh_token=r1&client_id=app',
+    });
+    expect(server.requests[0].headers['content-type']).toBe('application/x-www-form-urlencoded');
+    expect(server.requests[0].headers.authorization).toBeUndefined();
+    await server.close();
+  });
+});
+
+describe('biometrics', () => {
+  it('is false without an authenticator', async () => {
+    const { auth } = setup();
+    expect(auth.canUseBiometric()).toBe(false);
+    await expect(auth.authenticateWithBiometric('why')).resolves.toBe(false);
+  });
+
+  it('delegates, and turns errors into false', async () => {
+    const authenticate = jest.fn().mockResolvedValue(true);
+    const { auth } = setup(undefined, { biometric: { isAvailable: () => true, authenticate } });
+    expect(auth.canUseBiometric()).toBe(true);
+    await expect(auth.authenticateWithBiometric('why')).resolves.toBe(true);
+    expect(authenticate).toHaveBeenCalledWith('why');
+    authenticate.mockRejectedValue(new Error('cancel'));
+    await expect(auth.authenticateWithBiometric('why')).resolves.toBe(false);
+  });
+
+  it('is false when the authenticator throws from isAvailable', () => {
+    const { auth } = setup(undefined, {
+      biometric: {
+        isAvailable: (): boolean => {
+          throw new Error('x');
+        },
+        authenticate: async () => true,
+      },
+    });
+    expect(auth.canUseBiometric()).toBe(false);
+  });
+});
 
 describe('extractExpFromJwt', () => {
-  function buildJwt(payload: Record<string, unknown>): string {
-    const header = Buffer.from(JSON.stringify({ alg: 'HS256' })).toString('base64url');
-    const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
-    return `${header}.${body}.sig`;
-  }
+  const jwt = (payload: unknown): string =>
+    `h.${Buffer.from(JSON.stringify(payload)).toString('base64url')}.s`;
 
-  it('extracts the exp claim as milliseconds', () => {
-    const expSec = Math.floor(Date.now() / 1000) + 3600;
-    const jwt = buildJwt({ exp: expSec });
-    const result = extractExpFromJwt(jwt);
-    expect(result?.millisecondsSinceEpoch).toBe(expSec * 1000);
+  it('decodes base64url, padded or not (jwt-base64url)', () => {
+    const value = jwt({ exp: 2000000000, n: '??>' });
+    expect(value).toMatch(/[-_]/);
+    expect(extractExpFromJwt(value)?.millisecondsSinceEpoch).toBe(2000000000000);
+    const [h, p, s] = value.split('.');
+    const padded = `${h}.${p}${'='.repeat((4 - (p.length % 4)) % 4)}.${s}`;
+    expect(extractExpFromJwt(padded)?.millisecondsSinceEpoch).toBe(2000000000000);
   });
 
-  it('returns undefined when exp is missing', () => {
-    const jwt = buildJwt({ sub: 'user-1' });
-    expect(extractExpFromJwt(jwt)).toBeUndefined();
-  });
-
-  it('returns undefined for a malformed token', () => {
-    expect(extractExpFromJwt('not.a')).toBeUndefined();
-    expect(extractExpFromJwt('')).toBeUndefined();
+  it.each(['', 'x', 'a.!!!.c', 'a.e30.c'])('returns undefined for %j', (value) => {
+    expect(extractExpFromJwt(value)).toBeUndefined();
   });
 });

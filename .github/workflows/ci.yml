@@ -5,9 +5,12 @@ on:
     branches: ['**']
     tags-ignore: ['*']
 
+permissions:
+  contents: read
+
 jobs:
   ci:
     uses: Syzygy-Hub/.github/.github/workflows/rn-ci.yml@main
     with:
-      node_version: '20'
+      node_version: '22'
       eslint_config: '.eslintrc.ts.json'

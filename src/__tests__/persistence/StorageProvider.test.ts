@@ -1,6 +1,6 @@
 import { createStorageKey } from 'syzygy-foundation-rn';
 
-import { InMemoryStorageProvider } from '../../persistence/StorageProvider';
+import { InMemoryStorageProvider } from '../../testing/InMemoryStorageProvider';
 
 describe('InMemoryStorageProvider', () => {
   it('round-trips a string value', async () => {
@@ -76,14 +76,16 @@ describe('InMemoryStorageProvider', () => {
     expect(await p2.get(key)).toBeUndefined();
   });
 
-  it('get() throws TypeError when stored type mismatches requested type', async () => {
+  it('get() rejects with decoding_failed when stored type mismatches requested type', async () => {
     const provider = new InMemoryStorageProvider();
     // Store a string value under identifier 'count'
     const strKey = createStorageKey<string>('count');
     await provider.set('not-a-number', strKey);
     // Retrieve with a key that declares a number defaultValue — type hint is 'number'
     const numKey = createStorageKey<number>('count', 0);
-    await expect(provider.get(numKey)).rejects.toThrow(TypeError);
+    await expect(provider.get(numKey)).rejects.toMatchObject({
+      code: { rawValue: 'decoding_failed' },
+    });
     await expect(provider.get(numKey)).rejects.toThrow(/key "count".*type "string".*type "number"/);
   });
 
@@ -104,7 +106,7 @@ describe('InMemoryStorageProvider', () => {
     await expect(provider.get(readKey)).resolves.toBe(42);
   });
 
-  it('get() throws on malformed JSON string', async () => {
+  it('get() rejects with decoding_failed on malformed JSON string', async () => {
     const provider = new InMemoryStorageProvider();
     // Directly inject malformed JSON by setting a raw string via a valid key then
     // bypassing serialization by using the internal store indirectly.
@@ -123,8 +125,10 @@ describe('InMemoryStorageProvider', () => {
     store.set('malformed.key', '{not valid json');
 
     const key = createStorageKey<string>('malformed.key');
-    await expect(provider.get(key)).rejects.toThrow(TypeError);
-    await expect(provider.get(key)).rejects.toThrow(/malformed JSON/);
+    await expect(provider.get(key)).rejects.toMatchObject({
+      code: { rawValue: 'decoding_failed' },
+    });
+    await expect(provider.get(key)).rejects.toThrow(/Could not decode/);
   });
 
   it('concurrent reads and writes do not throw', async () => {
