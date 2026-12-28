@@ -27,11 +27,52 @@ export const SENSITIVE_KEYS: readonly string[] = Object.freeze([
   'uid',
   'traits',
   'sessionid',
+  'passwd',
+  'pwd',
+  'passcode',
+  'pin',
+  'otp',
+  'apisecret',
+  'apitoken',
+  'authtoken',
+  'sessiontoken',
+  'bearertoken',
+  'privatetoken',
+  'privatekey',
+  'secretkey',
+  'secretaccesskey',
+  'accesskey',
+  'csrftoken',
+  'xcsrftoken',
+  'xauthtoken',
+  'devicetoken',
+  'pushtoken',
+  'fcmtoken',
+  'codeverifier',
+  'clientassertion',
+  'assertion',
+  'xgoogapikey',
+  'subscriptionkey',
+  'ocpapimsubscriptionkey',
+  'signature',
+  'xamzsignature',
+  'xamzsecuritytoken',
+  'xamzcredential',
+  'cardnumber',
+  'creditcard',
+  'cvv',
+  'cvc',
+  'ssn',
 ]);
+
+/** Redacted in URL query and fragment parameters only. */
+const URL_ONLY_KEYS: readonly string[] = ['key', 'sig'];
+
+const normalizeKey = (key: string): string => key.toLowerCase().replace(/[-_]/g, '');
 
 /** Matches a key against {@link SENSITIVE_KEYS}, ignoring case, `-` and `_`. */
 export function isSensitiveKey(key: string): boolean {
-  return SENSITIVE_KEYS.includes(key.toLowerCase().replace(/[-_]/g, ''));
+  return SENSITIVE_KEYS.includes(normalizeKey(key));
 }
 
 /** Returns a copy of `headers` with sensitive values replaced. */
@@ -49,7 +90,10 @@ function decodeKey(key: string): string {
   }
 }
 
-/** Redacts user info and sensitive query or fragment parameters in a URL string. */
+/**
+ * Redacts user info and sensitive query or fragment parameters in a URL string.
+ * In these parameters `key` and `sig` are sensitive too.
+ */
 export function redactUrl(url: string): string {
   const withoutUserInfo = url.replace(
     /^([a-z][a-z0-9+.-]*:\/\/)[^/?#\\]*@/i,
@@ -59,9 +103,13 @@ export function redactUrl(url: string): string {
   if (start < 0) return withoutUserInfo;
   const tail = withoutUserInfo
     .slice(start)
-    .replace(/([^?&#=;]+)=([^&#;]*)/g, (match: string, key: string) =>
-      isSensitiveKey(decodeKey(key)) ? `${key}=${REDACTED}` : match,
-    );
+    // The value is optional so that a name without `=` is consumed once: linear time.
+    .replace(/([^?&#=;]+)(=[^&#;]*)?/g, (match: string, key: string, value?: string) => {
+      if (value === undefined) return match;
+      const name = decodeKey(key);
+      const sensitive = isSensitiveKey(name) || URL_ONLY_KEYS.includes(normalizeKey(name));
+      return sensitive ? `${key}=${REDACTED}` : match;
+    });
   return withoutUserInfo.slice(0, start) + tail;
 }
 

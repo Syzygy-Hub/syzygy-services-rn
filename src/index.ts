@@ -15,3 +15,6 @@ export * from './remoteconfig/RemoteConfigProvider';
 export * from './analytics/AnalyticsProvider';
 export * from './crashreporting/CrashReporter';
 export * from './websocket/WebSocketProvider';
+export * from './connectivity/ReportedConnectivityProvider';
+export * from './connectivity/PollingConnectivityProvider';
+export * from './connectivity/urlConnectivityCheck';

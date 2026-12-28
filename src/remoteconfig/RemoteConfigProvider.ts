@@ -1,5 +1,5 @@
-import { createNetworkRequest } from 'syzygy-foundation-rn';
-import type { NetworkClientProtocol } from 'syzygy-foundation-rn';
+import { createNetworkRequest, SystemTimeProvider } from 'syzygy-foundation-rn';
+import type { NetworkClientProtocol, TimeProvider } from 'syzygy-foundation-rn';
 
 import { utf8Decode } from '../internal/encoding';
 import { NetworkError } from '../networking/NetworkClient';
@@ -28,6 +28,8 @@ export interface NetworkRemoteConfigProviderOptions {
   defaults?: Record<string, unknown>;
   /** How long a fetched config stays fresh. Default 3600. */
   cacheTtlSeconds?: number;
+  /** Clock for the cache age. Default: the system clock. */
+  timeProvider?: TimeProvider;
 }
 
 const has = (object: object, key: string): boolean =>
@@ -39,6 +41,7 @@ export class NetworkRemoteConfigProvider implements RemoteConfigProvider {
   private readonly network: NetworkClientProtocol;
   private readonly defaults: Record<string, unknown>;
   private readonly cacheTtlMs: number;
+  private readonly timeProvider: TimeProvider;
   private cache: Record<string, unknown> = {};
   private _lastFetchTime: number | undefined;
 
@@ -47,6 +50,7 @@ export class NetworkRemoteConfigProvider implements RemoteConfigProvider {
     this.network = options.network;
     this.defaults = options.defaults ?? {};
     this.cacheTtlMs = (options.cacheTtlSeconds ?? 3600) * 1000;
+    this.timeProvider = options.timeProvider ?? new SystemTimeProvider();
   }
 
   /**
@@ -54,9 +58,11 @@ export class NetworkRemoteConfigProvider implements RemoteConfigProvider {
    * is not a JSON object, it rejects and keeps the previous values.
    */
   async fetch(): Promise<void> {
-    if (this._lastFetchTime !== undefined && Date.now() - this._lastFetchTime < this.cacheTtlMs) {
-      return;
-    }
+    const age =
+      this._lastFetchTime === undefined
+        ? undefined
+        : this.timeProvider.now().millisecondsSinceEpoch - this._lastFetchTime;
+    if (age !== undefined && age < this.cacheTtlMs) return;
     const response = await this.network.execute(
       createNetworkRequest({
         url: this.configUrl,
@@ -76,7 +82,7 @@ export class NetworkRemoteConfigProvider implements RemoteConfigProvider {
       throw new TypeError('Remote config must be a JSON object');
     }
     this.cache = remote as Record<string, unknown>;
-    this._lastFetchTime = Date.now();
+    this._lastFetchTime = this.timeProvider.now().millisecondsSinceEpoch;
   }
 
   getString(key: string, defaultValue?: string): string | undefined {

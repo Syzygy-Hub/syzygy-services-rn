@@ -1,10 +1,16 @@
-import { createNetworkResponse, SyzygyErrorCode, SyzygyErrorSeverity } from 'syzygy-foundation-rn';
+import {
+  createNetworkResponse,
+  SystemTimeProvider,
+  SyzygyErrorCode,
+  SyzygyErrorSeverity,
+} from 'syzygy-foundation-rn';
 import type {
   LoggerProtocol,
   NetworkClientProtocol,
   NetworkRequest,
   NetworkResponse,
   SyzygyError,
+  TimeProvider,
 } from 'syzygy-foundation-rn';
 
 import { redactUrl } from '../redaction/Redaction';
@@ -137,6 +143,8 @@ export interface FetchNetworkClientOptions {
   logger?: LoggerProtocol;
   /** Your own HTTP client. Defaults to the global `fetch`. */
   fetch?: FetchFunction;
+  /** Clock for the elapsed time in logs. Default: the system clock. */
+  timeProvider?: TimeProvider;
 }
 
 /** Retry delay: a numeric `Retry-After`, else full jitter. `retry` starts at 0. */
@@ -179,6 +187,7 @@ export class FetchNetworkClient implements NetworkClientProtocol {
   private readonly backoffClock: BackoffClock;
   private readonly logger?: LoggerProtocol;
   private readonly fetchFunction?: FetchFunction;
+  private readonly timeProvider: TimeProvider;
   private readonly _cancellers = new Set<() => void>();
   private _disposed = false;
 
@@ -190,6 +199,7 @@ export class FetchNetworkClient implements NetworkClientProtocol {
     this.backoffClock = options.backoffClock ?? defaultBackoffClock;
     this.logger = options.logger;
     this.fetchFunction = options.fetch;
+    this.timeProvider = options.timeProvider ?? new SystemTimeProvider();
   }
 
   /** Cancels in-flight requests; later calls to `execute()` throw. Safe to call twice. */
@@ -217,7 +227,7 @@ export class FetchNetworkClient implements NetworkClientProtocol {
       bodySize: String(intercepted.body ? intercepted.body.byteLength : 0),
     });
 
-    const startTime = Date.now();
+    const startTime = this.timeProvider.now();
     const retries = canRetry(intercepted) ? this.maxRetries : 0;
 
     for (let attempt = 0; ; attempt++) {
@@ -226,7 +236,7 @@ export class FetchNetworkClient implements NetworkClientProtocol {
         const response = await this._executeOnce(intercepted);
         this.logger?.debug(`[NetworkClient] <-- ${response.statusCode}`, {
           statusCode: String(response.statusCode),
-          elapsedMs: String(Date.now() - startTime),
+          elapsedMs: String(this.timeProvider.since(startTime).milliseconds),
           bodySize: String(response.data.byteLength),
         });
         return response;
@@ -242,7 +252,7 @@ export class FetchNetworkClient implements NetworkClientProtocol {
           this.logger?.error(
             `[NetworkClient] ERROR ${intercepted.method} ${url}`,
             new NetworkError(error.message, error.code, error.severity),
-            { elapsedMs: String(Date.now() - startTime) },
+            { elapsedMs: String(this.timeProvider.since(startTime).milliseconds) },
           );
           throw error;
         }

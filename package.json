@@ -1,6 +1,6 @@
 {
   "name": "syzygy-services-rn",
-  "version": "3.5.0",
+  "version": "3.5.7",
   "author": "Ayush Kumar Sethi (https://github.com/aks5686)",
   "description": "Concrete I/O service implementations for the Syzygy React Native ecosystem",
   "license": "MIT",

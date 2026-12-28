@@ -3,8 +3,8 @@ import {
   createNetworkRequest,
   createStorageKey,
   createSyzygyTimestamp,
-  isExpired,
   SyzygyErrorCode,
+  SystemTimeProvider,
 } from 'syzygy-foundation-rn';
 import type {
   AuthProvider,
@@ -15,11 +15,13 @@ import type {
   NetworkResponse,
   StorageKey,
   StorageProvider,
+  TimeProvider,
 } from 'syzygy-foundation-rn';
 
 import { compatStringCodec } from '../internal/codecs';
 import { utf8Decode, utf8Encode } from '../internal/encoding';
 import { warn } from '../internal/log';
+import { isExpiredAt } from '../internal/time';
 import { AuthenticatedNetworkClient } from '../networking/AuthenticatedNetworkClient';
 import { FetchNetworkClient } from '../networking/NetworkClient';
 import type { NoRedirectRequest } from '../networking/NetworkClient';
@@ -70,6 +72,8 @@ export interface JWTAuthProviderOptions {
   /** Without it, biometrics are unavailable. */
   biometric?: BiometricAuthenticator;
   logger?: LoggerProtocol;
+  /** Clock for token expiry. Default: the system clock. */
+  timeProvider?: TimeProvider;
 }
 
 /**
@@ -94,6 +98,7 @@ export class JWTAuthProvider implements AuthProvider {
   private readonly network: NetworkClientProtocol;
   private readonly biometric?: BiometricAuthenticator;
   private readonly logger?: LoggerProtocol;
+  private readonly timeProvider: TimeProvider;
 
   constructor(options: JWTAuthProviderOptions = {}) {
     if (options.network instanceof AuthenticatedNetworkClient) {
@@ -106,6 +111,7 @@ export class JWTAuthProvider implements AuthProvider {
     this.refreshConfig = options.refresh;
     this.network = options.network ?? new FetchNetworkClient();
     this.biometric = options.biometric;
+    this.timeProvider = options.timeProvider ?? new SystemTimeProvider();
     void this.restore();
   }
 
@@ -160,6 +166,9 @@ export class JWTAuthProvider implements AuthProvider {
    * Refreshes the access token. Concurrent calls share one request.
    *
    * HTTP 400 and 401 end the session. Other failures keep the stored token.
+   *
+   * It settles only after the new token has been written, or the rejected one
+   * removed. A failed write is logged and the token is still returned.
    * @throws {@link AuthError}
    */
   refresh(): Promise<AuthToken> {
@@ -181,6 +190,7 @@ export class JWTAuthProvider implements AuthProvider {
     }
   }
 
+  /** Whether the injected {@link BiometricAuthenticator} says it can prompt. */
   canUseBiometric(): boolean {
     try {
       return this.biometric?.isAvailable() === true;
@@ -189,7 +199,12 @@ export class JWTAuthProvider implements AuthProvider {
     }
   }
 
-  /** Never rejects: cancellation, failure and errors all resolve to `false`. */
+  /**
+   * Never rejects: cancellation, failure and errors all resolve to `false`.
+   *
+   * This is a yes/no check inside the app. It does not encrypt or bind the
+   * stored token: see {@link BiometricAuthenticator} for its limits.
+   */
   async authenticateWithBiometric(reason: string): Promise<boolean> {
     if (!this.canUseBiometric()) return false;
     try {
@@ -202,7 +217,9 @@ export class JWTAuthProvider implements AuthProvider {
   // ---------------------------------------------------------------------------
 
   /** The token to use instead of a refresh result that arrived too late. */
-  private _superseded(): AuthToken {
+  private async _superseded(): Promise<AuthToken> {
+    // A token set by `authenticate()` may still be being written.
+    await this.flush();
     if (!this._token) throw AuthError.cancelled();
     return this._token;
   }
@@ -235,10 +252,14 @@ export class JWTAuthProvider implements AuthProvider {
       throw AuthError.refreshFailed(`HTTP ${status}`, SyzygyErrorCode.unauthenticated, failure);
     }
 
-    const token = response?.isSuccess ? parseTokenResponse(response, current) : undefined;
+    const token = response?.isSuccess
+      ? parseTokenResponse(response, current, this.timeProvider)
+      : undefined;
     if (!token) {
       this._setState(
-        isExpired(current) ? AuthState.expired(current) : AuthState.authenticated(current),
+        isExpiredAt(current, this.timeProvider)
+          ? AuthState.expired(current)
+          : AuthState.authenticated(current),
       );
       if (failure) {
         throw AuthError.refreshFailed(
@@ -271,7 +292,11 @@ export class JWTAuthProvider implements AuthProvider {
 
     this._token = token;
     if (fromLegacy) void this._migrate(token);
-    this._setState(isExpired(token) ? AuthState.expired(token) : AuthState.authenticated(token));
+    this._setState(
+      isExpiredAt(token, this.timeProvider)
+        ? AuthState.expired(token)
+        : AuthState.authenticated(token),
+    );
   }
 
   private async _migrate(token: AuthToken): Promise<void> {
@@ -381,7 +406,11 @@ function refreshRequest(config: TokenRefreshConfig, refreshToken: string): NoRed
   return { ...request, redirect: 'manual' };
 }
 
-function parseTokenResponse(response: NetworkResponse, current: AuthToken): AuthToken | undefined {
+function parseTokenResponse(
+  response: NetworkResponse,
+  current: AuthToken,
+  time: TimeProvider,
+): AuthToken | undefined {
   let json: Record<string, unknown>;
   try {
     const parsed: unknown = JSON.parse(utf8Decode(response.data));
@@ -401,7 +430,7 @@ function parseTokenResponse(response: NetworkResponse, current: AuthToken): Auth
     accessToken: access,
     refreshToken: typeof refresh === 'string' && refresh !== '' ? refresh : current.refreshToken,
     expiresAt: Number.isFinite(seconds)
-      ? createSyzygyTimestamp(Date.now() + seconds * 1000)
+      ? createSyzygyTimestamp(time.now().millisecondsSinceEpoch + seconds * 1000)
       : extractExpFromJwt(access),
   };
 }

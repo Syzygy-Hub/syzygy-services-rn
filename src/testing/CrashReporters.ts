@@ -1,3 +1,6 @@
+import { SystemTimeProvider } from 'syzygy-foundation-rn';
+import type { TimeProvider } from 'syzygy-foundation-rn';
+
 import type { Breadcrumb, CrashReporter, CrashUserContext } from '../crashreporting/CrashReporter';
 import { redactProperties } from '../redaction/Redaction';
 
@@ -77,6 +80,13 @@ export class InMemoryCrashReporter extends BaseCrashReporter {
   readonly errors: ErrorRecord[] = [];
   private _breadcrumbs: Breadcrumb[] = [];
   private static readonly MAX_BREADCRUMBS = 20;
+  private readonly timeProvider: TimeProvider;
+
+  /** `timeProvider` stamps the breadcrumbs. Default: the system clock. */
+  constructor(timeProvider: TimeProvider = new SystemTimeProvider()) {
+    super();
+    this.timeProvider = timeProvider;
+  }
 
   reportCrash(message: string, metadata: Record<string, string> = {}): void {
     this.crashes.push({
@@ -98,7 +108,7 @@ export class InMemoryCrashReporter extends BaseCrashReporter {
     this._breadcrumbs.push({
       message,
       metadata: redactProperties(metadata),
-      timestamp: Date.now(),
+      timestamp: this.timeProvider.now().millisecondsSinceEpoch,
     });
   }
 

@@ -1,4 +1,4 @@
-[![React Native](https://img.shields.io/badge/React%20Native-TypeScript-61DAFB?style=flat)](https://reactnative.dev) [![TypeScript](https://img.shields.io/badge/TypeScript-5.0%2B-3178C6?logo=typescript&logoColor=white&style=flat)](https://www.typescriptlang.org) [![CI](https://img.shields.io/github/actions/workflow/status/Syzygy-Hub/syzygy-services-rn/ci.yml?label=ci&style=flat)](https://github.com/Syzygy-Hub/syzygy-services-rn/actions/workflows/ci.yml) [![Version](https://img.shields.io/badge/version-3.5.0-D85A30?style=flat)](https://github.com/Syzygy-Hub/syzygy-services-rn/releases) [![License](https://img.shields.io/badge/License-MIT-green?style=flat)](LICENSE)
+[![React Native](https://img.shields.io/badge/React%20Native-TypeScript-61DAFB?style=flat)](https://reactnative.dev) [![TypeScript](https://img.shields.io/badge/TypeScript-5.0%2B-3178C6?logo=typescript&logoColor=white&style=flat)](https://www.typescriptlang.org) [![CI](https://img.shields.io/github/actions/workflow/status/Syzygy-Hub/syzygy-services-rn/ci.yml?label=ci&style=flat)](https://github.com/Syzygy-Hub/syzygy-services-rn/actions/workflows/ci.yml) [![Version](https://img.shields.io/badge/version-3.5.7-D85A30?style=flat)](https://github.com/Syzygy-Hub/syzygy-services-rn/releases) [![License](https://img.shields.io/badge/License-MIT-green?style=flat)](LICENSE)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Syzygy-Hub/.github/main/brand/assets/banners/syzygy-banner-dark-1200.png">
@@ -7,7 +7,7 @@
 
 # syzygy-services-rn
 
-Concrete I/O service implementations for the Syzygy React Native ecosystem — networking, persistence, auth, file management, push notifications, device services, remote config, analytics, crash reporting, and WebSocket.
+Concrete I/O service implementations for the Syzygy React Native ecosystem — networking, persistence, auth, file management, push notifications, device services, remote config, analytics, crash reporting, WebSocket, and online/offline detection.
 
 ## Entry points
 
@@ -28,6 +28,7 @@ Concrete I/O service implementations for the Syzygy React Native ecosystem — n
 | Device | `DeviceProvider` | `DefaultDeviceProvider` |
 | Files | `FileProvider` | yours, or `NodeFileProvider` |
 | Analytics, crash reporting | `ExtendedAnalyticsProvider`, `CrashReporter` | yours |
+| Online/offline | `ConnectivityProvider` | `ReportedConnectivityProvider`, `PollingConnectivityProvider` |
 
 ## Installation
 
@@ -150,6 +151,10 @@ async function createAuth(): Promise<JWTAuthProvider> {
 
 On iOS add `NSFaceIDUsageDescription` to `Info.plist`.
 
+**Limits:** biometrics here are a yes/no check inside the app. It does not encrypt or bind the stored token,
+and a rooted, jailbroken or modified app can bypass it, so the server must verify anything sensitive. Which
+biometrics count is decided by your adapter.
+
 ## Networking
 
 Every non-2xx response throws a `NetworkError` with `statusCode`, `headers`, `body` and the message
@@ -185,6 +190,31 @@ const client = new FetchNetworkClient({
     };
   },
 });
+```
+
+## Online/offline
+
+Services has no native detector. Report what your own detector says:
+
+```ts
+import { ReportedConnectivityProvider } from 'syzygy-services-rn';
+
+const connectivity = new ReportedConnectivityProvider();
+connectivity.subscribe((state) => console.log(state)); // 'unknown' at once, then each change
+connectivity.report('disconnected');
+```
+
+Or poll a URL you control (there is no default):
+
+```ts
+import { PollingConnectivityProvider, urlConnectivityCheck } from 'syzygy-services-rn';
+
+const connectivity = new PollingConnectivityProvider(
+  urlConnectivityCheck('https://api.example.com/health'), // HEAD, 5 s timeout
+  30_000, // milliseconds; at least 1000
+);
+void connectivity.refresh(); // check now
+connectivity.dispose(); // stops polling
 ```
 
 ## WebSocket
@@ -246,8 +276,11 @@ and requests `POST_NOTIFICATIONS`.
 
 ## Redaction, IDs and logging
 
-`redactHeaders`, `redactUrl` and `redactProperties` share one list of sensitive names. The network logger
+`redactHeaders`, `redactUrl` and `redactProperties` share one list of sensitive names (`SENSITIVE_KEYS`);
+in URL query and fragment parameters `key` and `sig` are redacted too. The network logger
 redacts URLs and never logs bodies or header values. `ConsoleAnalyticsProvider` logs only when `__DEV__`.
+
+Classes that read the time accept a Foundation `TimeProvider` (default: the system clock).
 
 Session and device IDs come from Foundation's `SyzygyID`. React Native has no global `crypto`, so add a
 polyfill such as `react-native-get-random-values` for secure randomness.

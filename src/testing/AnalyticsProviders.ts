@@ -1,5 +1,5 @@
-import { createAnalyticsEvent, SyzygyID } from 'syzygy-foundation-rn';
-import type { AnalyticsEvent, AnalyticsProperties } from 'syzygy-foundation-rn';
+import { createAnalyticsEvent, SystemTimeProvider, SyzygyID } from 'syzygy-foundation-rn';
+import type { AnalyticsEvent, AnalyticsProperties, TimeProvider } from 'syzygy-foundation-rn';
 
 import type { ExtendedAnalyticsProvider } from '../analytics/AnalyticsProvider';
 import { REDACTED, redactProperties } from '../redaction/Redaction';
@@ -16,6 +16,12 @@ function log(...args: unknown[]): void {
 abstract class BaseAnalyticsProvider implements ExtendedAnalyticsProvider {
   private _userProperties: AnalyticsProperties = {};
   private _sessionId: string = SyzygyID.generate().rawValue;
+  private readonly timeProvider: TimeProvider;
+
+  /** `timeProvider` stamps the screen view events. Default: the system clock. */
+  constructor(timeProvider: TimeProvider = new SystemTimeProvider()) {
+    this.timeProvider = timeProvider;
+  }
 
   abstract track(event: AnalyticsEvent): void;
 
@@ -37,7 +43,8 @@ abstract class BaseAnalyticsProvider implements ExtendedAnalyticsProvider {
   }
 
   trackScreen(screenName: string, properties: AnalyticsProperties = {}): void {
-    this.track(createAnalyticsEvent('screen_view', { screenName, ...properties }));
+    const event = createAnalyticsEvent('screen_view', { screenName, ...properties });
+    this.track({ ...event, timestamp: this.timeProvider.now() });
   }
 
   setUserProperties(properties: AnalyticsProperties): void {
