@@ -12,7 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - `ReportedConnectivityProvider`, `PollingConnectivityProvider` and `urlConnectivityCheck`: Foundation `ConnectivityProvider`s without native code
 - A Foundation `TimeProvider` can be passed to `JWTAuthProvider`, `AuthenticatedNetworkClient`, `FetchNetworkClient`, `NetworkRemoteConfigProvider` and the in-memory analytics, crash and remote config doubles
-- More sensitive names are redacted, and `key` and `sig` in URL query and fragment parameters
+- More sensitive names are redacted, and `key` and `sig` in URL query parameters
+- URLs are redacted inside ordinary text, header values, crash and breadcrumb messages, and error messages and stacks
+
+### Changed
+- A non-empty URL fragment is now redacted whole
 - Documentation of the limits of the biometric check
 
 ### Fixed

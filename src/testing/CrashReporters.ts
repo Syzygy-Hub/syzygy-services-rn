@@ -2,7 +2,37 @@ import { SystemTimeProvider } from 'syzygy-foundation-rn';
 import type { TimeProvider } from 'syzygy-foundation-rn';
 
 import type { Breadcrumb, CrashReporter, CrashUserContext } from '../crashreporting/CrashReporter';
-import { redactProperties } from '../redaction/Redaction';
+import { redactProperties, redactText } from '../redaction/Redaction';
+
+/**
+ * `error` itself when nothing in it needs hiding, else a copy of the same class
+ * with its message, stack and causes redacted.
+ */
+function redactError(error: Error, seen: Set<Error> = new Set()): Error {
+  seen.add(error);
+  const changes: Record<string, unknown> = {};
+  for (const key of ['message', 'stack', 'cause', 'underlyingError']) {
+    const value = (error as unknown as Record<string, unknown>)[key];
+    if (typeof value === 'string') {
+      const safe = redactText(value);
+      if (safe !== value) changes[key] = safe;
+    } else if (value instanceof Error && !seen.has(value)) {
+      const safe = redactError(value, seen);
+      if (safe !== value) changes[key] = safe;
+    }
+  }
+  if (Object.keys(changes).length === 0) return error;
+  const copy = Object.create(
+    Object.getPrototypeOf(error) as object,
+    Object.getOwnPropertyDescriptors(error),
+  ) as Error;
+  // V8 makes `stack` an accessor that only works on the original.
+  changes.stack ??= error.stack;
+  for (const [key, value] of Object.entries(changes)) {
+    Object.defineProperty(copy, key, { value, configurable: true, writable: true });
+  }
+  return copy;
+}
 
 abstract class BaseCrashReporter implements CrashReporter {
   private _userContext: CrashUserContext | undefined;
@@ -38,16 +68,16 @@ abstract class BaseCrashReporter implements CrashReporter {
 /** Writes redacted reports to `console.error`. */
 export class ConsoleCrashReporter extends BaseCrashReporter {
   reportCrash(message: string, metadata: Record<string, string> = {}): void {
-    this._print('CRASH:', message, metadata);
+    this._print('CRASH:', redactText(message), metadata);
   }
 
   recordError(error: Error, metadata: Record<string, string> = {}): void {
-    this._print('ERROR:', error.message, metadata);
+    this._print('ERROR:', redactText(error.message), metadata);
   }
 
   leaveBreadcrumb(message: string, metadata: Record<string, string> = {}): void {
     // eslint-disable-next-line no-console
-    console.error('[CrashReporter] BREADCRUMB:', message, redactProperties(metadata));
+    console.error('[CrashReporter] BREADCRUMB:', redactText(message), redactProperties(metadata));
   }
 
   clearBreadcrumbs(): void {
@@ -91,14 +121,18 @@ export class InMemoryCrashReporter extends BaseCrashReporter {
   reportCrash(message: string, metadata: Record<string, string> = {}): void {
     this.crashes.push({
       kind: 'crash',
-      message,
+      message: redactText(message),
       metadata: this.merged(metadata),
       breadcrumbs: [...this._breadcrumbs],
     });
   }
 
   recordError(error: Error, metadata: Record<string, string> = {}): void {
-    this.errors.push({ kind: 'error', error, metadata: this.merged(metadata) });
+    this.errors.push({
+      kind: 'error',
+      error: redactError(error),
+      metadata: this.merged(metadata),
+    });
   }
 
   leaveBreadcrumb(message: string, metadata: Record<string, string> = {}): void {
@@ -106,7 +140,7 @@ export class InMemoryCrashReporter extends BaseCrashReporter {
       this._breadcrumbs.shift();
     }
     this._breadcrumbs.push({
-      message,
+      message: redactText(message),
       metadata: redactProperties(metadata),
       timestamp: this.timeProvider.now().millisecondsSinceEpoch,
     });

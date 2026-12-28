@@ -277,7 +277,9 @@ and requests `POST_NOTIFICATIONS`.
 ## Redaction, IDs and logging
 
 `redactHeaders`, `redactUrl` and `redactProperties` share one list of sensitive names (`SENSITIVE_KEYS`);
-in URL query and fragment parameters `key` and `sig` are redacted too. The network logger
+in URL query parameters `key` and `sig` are redacted too. In every URL, also one inside ordinary text, the
+user info, a non-empty fragment (whole) and sensitive query values are hidden. This covers logged headers,
+properties, traits, crash and breadcrumb messages, and error messages and stacks. The network logger
 redacts URLs and never logs bodies or header values. `ConsoleAnalyticsProvider` logs only when `__DEV__`.
 
 Classes that read the time accept a Foundation `TimeProvider` (default: the system clock).

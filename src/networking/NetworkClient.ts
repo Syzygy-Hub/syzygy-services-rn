@@ -13,7 +13,7 @@ import type {
   TimeProvider,
 } from 'syzygy-foundation-rn';
 
-import { redactUrl } from '../redaction/Redaction';
+import { redactText, redactUrl } from '../redaction/Redaction';
 
 // ---------------------------------------------------------------------------
 // NetworkError
@@ -217,7 +217,7 @@ export class FetchNetworkClient implements NetworkClientProtocol {
       intercepted = await interceptor.intercept(intercepted);
     }
 
-    const url = redactUrl(intercepted.url);
+    const url = redactUrl(encodeDelimiters(intercepted.url));
     this.logger?.debug(`[NetworkClient] --> ${intercepted.method} ${url}`, {
       method: intercepted.method,
       url,
@@ -251,7 +251,7 @@ export class FetchNetworkClient implements NetworkClientProtocol {
           // Without the response, so a logger cannot serialize headers or the body.
           this.logger?.error(
             `[NetworkClient] ERROR ${intercepted.method} ${url}`,
-            new NetworkError(error.message, error.code, error.severity),
+            new NetworkError(redactText(error.message), error.code, error.severity),
             { elapsedMs: String(this.timeProvider.since(startTime).milliseconds) },
           );
           throw error;
@@ -365,6 +365,11 @@ export class FetchNetworkClient implements NetworkClientProtocol {
     }
     return createNetworkResponse({ statusCode, data, headers });
   }
+}
+
+/** A URL to be logged is one URL, so nothing in it may end it early. */
+function encodeDelimiters(url: string): string {
+  return url.replace(/[\s"'<>]/g, (char) => (char === "'" ? '%27' : encodeURIComponent(char)));
 }
 
 /** React Native's `fetch` has no `redirected`, so the final URL is compared instead. */

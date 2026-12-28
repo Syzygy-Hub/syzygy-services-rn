@@ -5,7 +5,14 @@ export * from './auth/AuthProvider';
 export * from './auth/AuthError';
 export * from './auth/BiometricAuthenticator';
 export * from './auth/jwt';
-export * from './redaction/Redaction';
+export {
+  isSensitiveKey,
+  REDACTED,
+  redactHeaders,
+  redactProperties,
+  redactUrl,
+  SENSITIVE_KEYS,
+} from './redaction/Redaction';
 export { utf8Decode, utf8Encode } from './internal/encoding';
 export * from './filemanagement/FileProvider';
 export * from './pushnotifications/NotificationPayload';

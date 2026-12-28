@@ -2,7 +2,7 @@ import { createAnalyticsEvent, SystemTimeProvider, SyzygyID } from 'syzygy-found
 import type { AnalyticsEvent, AnalyticsProperties, TimeProvider } from 'syzygy-foundation-rn';
 
 import type { ExtendedAnalyticsProvider } from '../analytics/AnalyticsProvider';
-import { REDACTED, redactProperties } from '../redaction/Redaction';
+import { REDACTED, redactProperties, redactText } from '../redaction/Redaction';
 
 declare const __DEV__: boolean | undefined;
 
@@ -29,6 +29,7 @@ abstract class BaseAnalyticsProvider implements ExtendedAnalyticsProvider {
   protected prepare(event: AnalyticsEvent): AnalyticsEvent {
     return {
       ...event,
+      name: redactText(event.name),
       properties: { ...redactProperties(event.properties), sessionId: this._sessionId },
     };
   }
@@ -93,7 +94,7 @@ export class InMemoryAnalyticsProvider extends BaseAnalyticsProvider {
   }
 
   trackScreen(screenName: string, properties: AnalyticsProperties = {}): void {
-    this.screenViews.push(screenName);
+    this.screenViews.push(redactText(screenName));
     super.trackScreen(screenName, properties);
   }
 }
