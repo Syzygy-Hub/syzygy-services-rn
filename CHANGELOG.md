@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A Foundation `TimeProvider` can be passed to `JWTAuthProvider`, `AuthenticatedNetworkClient`, `FetchNetworkClient`, `NetworkRemoteConfigProvider` and the in-memory analytics, crash and remote config doubles
 - More sensitive names are redacted, and `key` and `sig` in URL query parameters
 - URLs are redacted inside ordinary text, header values, crash and breadcrumb messages, and error messages and stacks
+- A logged string that starts with a URL is first redacted as one URL, so a hidden value holding a space is hidden whole; so is an error message that starts with a URL inside a stack trace
 
 ### Changed
 - A non-empty URL fragment is now redacted whole

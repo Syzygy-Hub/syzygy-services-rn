@@ -166,11 +166,8 @@ function findUrl(text: string, from: number): { start: number; end: number } | u
   return undefined;
 }
 
-/**
- * Redacts every URL inside `text` and leaves the rest as it is. Used for every
- * logged string; not exported from the package.
- */
-export function redactText(text: string): string {
+/** Redacts every URL inside `text` and leaves the rest as it is. */
+function redactUrlsInside(text: string): string {
   let result = '';
   let done = 0;
   for (let url = findUrl(text, 0); url; url = findUrl(text, done)) {
@@ -216,6 +213,53 @@ function redactUserInfo(url: string): string {
  */
 export function redactUrl(url: string): string {
   return redactQueryAndFragment(redactUserInfo(url));
+}
+
+/** White space, if any, then a scheme and `://`. */
+const STARTS_WITH_URL = /^\s*[a-z][a-z0-9+.-]*:\/\//i;
+
+/** A line's `<type name>: `, also after `Caused by: `, when a URL follows it. */
+const ERROR_HEADER =
+  /^[ \t]*(?:Caused by: )?[\w$.]*(?:Error|Exception):(?=\s*[a-zA-Z][a-zA-Z0-9+.-]*:\/\/)/gm;
+
+/** Redacts each error message that starts with a URL as one URL, up to the stack frames. */
+function redactErrorMessages(text: string): string {
+  const header = new RegExp(ERROR_HEADER);
+  const messageEnd = /\n[ \t]*(?:at |Caused by: )/g;
+  let result = '';
+  let done = 0;
+  while (header.exec(text)) {
+    const start = header.lastIndex;
+    messageEnd.lastIndex = start;
+    const end = messageEnd.exec(text)?.index ?? text.length;
+    result += text.slice(done, start) + redactUrl(text.slice(start, end));
+    done = end;
+    header.lastIndex = end;
+  }
+  return result + text.slice(done);
+}
+
+/**
+ * Redacts one logged string; not exported from the package. A string that starts
+ * with a URL is first redacted as one URL, so a value holding a space is hidden
+ * whole. So is the message in `<type name>: <message>`. Then every URL inside the
+ * text is redacted.
+ */
+export function redactText(text: string): string {
+  const safe = STARTS_WITH_URL.test(text) ? redactUrl(text) : text;
+  return redactUrlsInside(redactErrorMessages(safe));
+}
+
+/**
+ * Redacts the stack of an error with this `message`; not exported from the
+ * package. Knowing the message, it works for any type name.
+ */
+export function redactStack(stack: string, message: string): string {
+  const start = STARTS_WITH_URL.test(message) ? stack.indexOf(`: ${message}`) + 2 : 0;
+  const rest = stack.slice(start + message.length);
+  const isHeader = start > 2 && !stack.slice(0, start).includes('\n') && /^(\n|$)/.test(rest);
+  if (!isHeader) return redactText(stack);
+  return stack.slice(0, start) + redactText(message) + redactText(rest);
 }
 
 function redact(value: unknown, seen: Set<object>): unknown {

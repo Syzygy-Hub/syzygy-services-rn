@@ -1,4 +1,4 @@
-import { createNetworkRequest } from 'syzygy-foundation-rn';
+import { createAnalyticsEvent, createNetworkRequest } from 'syzygy-foundation-rn';
 
 import { FetchNetworkClient } from '../../networking/NetworkClient';
 import {
@@ -7,7 +7,10 @@ import {
   redactProperties,
   redactUrl,
 } from '../../redaction/Redaction';
-import { InMemoryAnalyticsProvider } from '../../testing/AnalyticsProviders';
+import {
+  ConsoleAnalyticsProvider,
+  InMemoryAnalyticsProvider,
+} from '../../testing/AnalyticsProviders';
 import { ConsoleCrashReporter, InMemoryCrashReporter } from '../../testing/CrashReporters';
 
 it('matches keys ignoring case, - and _ (redact-keys)', () => {
@@ -162,6 +165,146 @@ it.each(PAIRS)('redacts %s', (input, output) => {
   expect(redactProperties({ note: output })).toEqual({ note: output });
 });
 
+/** Logged strings that start with a URL: a space does not end that one. */
+const LEADING_URL_PAIRS: [string, string][] = [
+  ['https://h.test/p?password=correct horse', 'https://h.test/p?password=<redacted>'],
+  ['https://h.test/p?password=a b&page=2', 'https://h.test/p?password=<redacted>&page=2'],
+  ['https://user:my pass@h.test/p', 'https://<redacted>@h.test/p'],
+  [
+    'https://a.test/x then https://u:p@b.test/y',
+    'https://a.test/x then https://<redacted>@b.test/y',
+  ],
+  ['https://h.test/p?page=2 returned 500', 'https://h.test/p?page=2 returned 500'],
+  ['  https://h.test/?token=a b', '  https://h.test/?token=<redacted>'],
+];
+
+describe.each(LEADING_URL_PAIRS)('a logged string that starts with a URL: %s', (input, output) => {
+  it('is redacted in headers, metadata and nested values', () => {
+    expect(redactHeaders({ Referer: input })).toEqual({ Referer: output });
+    expect(redactProperties({ page: input, a: [{ note: [input] }] })).toEqual({
+      page: output,
+      a: [{ note: [output] }],
+    });
+    // Redacting again changes nothing.
+    expect(redactProperties({ note: output })).toEqual({ note: output });
+  });
+
+  it('is redacted in analytics', () => {
+    const analytics = new InMemoryAnalyticsProvider();
+    analytics.track(createAnalyticsEvent(input, { from: input, more: { deep: input } }));
+    analytics.trackScreen(input);
+    expect(analytics.events[0]).toMatchObject({
+      name: output,
+      properties: { from: output, more: { deep: output } },
+    });
+    expect(analytics.events[1].properties.screenName).toBe(output);
+    expect(analytics.screenViews).toEqual([output]);
+  });
+
+  it('is redacted in crash messages, custom keys, breadcrumbs and errors', () => {
+    const crash = new InMemoryCrashReporter();
+    crash.setMetadata('page', input);
+    crash.leaveBreadcrumb(input, { where: input });
+    crash.reportCrash(input, { also: input });
+    crash.recordError(new Error(input));
+    expect(crash.metadata).toEqual({ page: output });
+    expect(crash.crashes[0]).toMatchObject({
+      message: output,
+      metadata: { page: output, also: output },
+      breadcrumbs: [{ message: output, metadata: { where: output } }],
+    });
+    expect(crash.errors[0].error.message).toBe(output);
+  });
+
+  it('is redacted in what the console providers print', () => {
+    const calls: unknown[][] = [];
+    const print = (...args: unknown[]): void => void calls.push(args);
+    const spies = [
+      jest.spyOn(console, 'error').mockImplementation(print),
+      jest.spyOn(console, 'log').mockImplementation(print),
+    ];
+    const scope = globalThis as { __DEV__?: boolean };
+    const dev = scope.__DEV__;
+    scope.__DEV__ = true;
+    try {
+      const crash = new ConsoleCrashReporter();
+      crash.setUserContext({ userId: 'u', name: input } as never);
+      crash.reportCrash(input);
+      crash.leaveBreadcrumb(input);
+      new ConsoleAnalyticsProvider().identify('u', { home: input });
+    } finally {
+      scope.__DEV__ = dev;
+      spies.forEach((spy) => spy.mockRestore());
+    }
+    expect(calls).toEqual([
+      ['[CrashReporter] CRASH:', output, {}, { userId: '<redacted>', name: output }],
+      ['[CrashReporter] BREADCRUMB:', output, {}],
+      ['[Analytics] identify', '<redacted>', { home: output }],
+    ]);
+  });
+});
+
+it('ends a URL at a space when the string starts with anything else', () => {
+  const input = 'see https://h.test/?token=a b';
+  expect(redactHeaders({ Referer: input })).toEqual({
+    Referer: 'see https://h.test/?token=<redacted> b',
+  });
+  expect(redactProperties({ note: '1https://h.test/?token=a b' })).toEqual({
+    note: '1https://h.test/?token=<redacted> b',
+  });
+});
+
+const LEAKY = 'https://h.test/p?password=correct horse';
+const CLEAN = 'https://h.test/p?password=<redacted>';
+
+it.each([
+  [`Error: ${LEAKY}`, `Error: ${CLEAN}`],
+  [`TypeError: ${LEAKY}\n    at f (a.js:1:2)`, `TypeError: ${CLEAN}\n    at f (a.js:1:2)`],
+  [
+    `java.io.IOException: ${LEAKY}\n\tat a.b(C.java:1)\nCaused by: a.BException: ${LEAKY}\n\tat d`,
+    `java.io.IOException: ${CLEAN}\n\tat a.b(C.java:1)\nCaused by: a.BException: ${CLEAN}\n\tat d`,
+  ],
+  ['Failed: https://h.test/?token=a (500)', 'Failed: https://h.test/?token=<redacted> (500)'],
+])('redacts a message that starts with a URL in error text: %s', (input, output) => {
+  const crash = new InMemoryCrashReporter();
+  crash.leaveBreadcrumb(input);
+  crash.reportCrash(input, { stack: input });
+  expect(crash.crashes[0]).toMatchObject({
+    message: output,
+    metadata: { stack: output },
+    breadcrumbs: [{ message: output }],
+  });
+  expect(redactProperties({ note: output })).toEqual({ note: output });
+});
+
+it('redacts a message that starts with a URL in the stacks of an error and its causes', () => {
+  class Offline extends Error {
+    readonly name = 'Offline';
+  }
+  const inner = new Error(LEAKY);
+  const middle = Object.assign(new Error('middle'), { underlyingError: inner });
+  const outer = Object.assign(new Offline(LEAKY), { cause: middle });
+  outer.stack = `Offline: ${LEAKY}\n    at f (https://h.test/a.js?sig=1:2:3)`;
+  const crash = new InMemoryCrashReporter();
+  crash.recordError(outer);
+
+  const recorded = crash.errors[0].error as typeof outer;
+  expect(recorded.message).toBe(CLEAN);
+  expect(recorded.stack).toBe(`Offline: ${CLEAN}\n    at f (https://h.test/a.js?sig=<redacted>`);
+  const cause = recorded.cause.underlyingError;
+  expect(cause.message).toBe(CLEAN);
+  expect(cause.stack).toContain(`Error: ${CLEAN}\n    at `);
+  expect(cause.stack).not.toContain('horse');
+});
+
+it('redacts a stack that does not start with the message', () => {
+  const error = new Error('https://h.test');
+  error.stack = 'f@: https://h.test/a.js?sig=1:2:3';
+  const crash = new InMemoryCrashReporter();
+  crash.recordError(error);
+  expect(crash.errors[0].error.stack).toBe('f@: https://h.test/a.js?sig=<redacted>');
+});
+
 const secret = 'at https://h.test/?token=abc now';
 const safe = 'at https://h.test/?token=<redacted> now';
 
@@ -238,10 +381,20 @@ it.each([
   ['many URLs', long('a://b ')],
   ['many separators', long('1://')],
   ['many parameters', `https://h.test/?${long('a=1;')}`],
+  ['a leading URL, then spaces', `https://h.test/?token=${long(' ')}`],
+  ['a leading URL, then many schemes', `https://h.test/?token=${long('https://')}`],
+  ['a leading URL, then many URLs', `https://h.test/ ${long('https://u@h.test ')}`],
+  ['many error lines', long('Error: https://h.test/?token=a b\n')],
+  ['many causes', long('Caused by: Error: https://h.test/?token=a b\n\tat f\n')],
+  ['a long type name', long('Error')],
+  ['line breaks', `Error:${long('\r\n')}`],
+  ['spaces only', long(' ')],
+  ['spaces, then a URL', `${long(' ')}https://h.test/?token=a b`],
   ['many markers', `a://${long('<redacted>')}`],
 ])('stays linear: %s', (_name, input) => {
   const start = performance.now();
   redactUrl(input);
   redactProperties({ text: input });
+  redactHeaders({ Referer: input });
   expect(performance.now() - start).toBeLessThan(1000);
 });

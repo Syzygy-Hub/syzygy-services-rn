@@ -2,7 +2,7 @@ import { SystemTimeProvider } from 'syzygy-foundation-rn';
 import type { TimeProvider } from 'syzygy-foundation-rn';
 
 import type { Breadcrumb, CrashReporter, CrashUserContext } from '../crashreporting/CrashReporter';
-import { redactProperties, redactText } from '../redaction/Redaction';
+import { redactProperties, redactStack, redactText } from '../redaction/Redaction';
 
 /**
  * `error` itself when nothing in it needs hiding, else a copy of the same class
@@ -14,7 +14,7 @@ function redactError(error: Error, seen: Set<Error> = new Set()): Error {
   for (const key of ['message', 'stack', 'cause', 'underlyingError']) {
     const value = (error as unknown as Record<string, unknown>)[key];
     if (typeof value === 'string') {
-      const safe = redactText(value);
+      const safe = key === 'stack' ? redactStack(value, error.message) : redactText(value);
       if (safe !== value) changes[key] = safe;
     } else if (value instanceof Error && !seen.has(value)) {
       const safe = redactError(value, seen);

@@ -13,7 +13,7 @@ cases are in `Syzygy-Hub/.github` (`engineering/conformance/services.json`); the
 | WebSocket | `websocket/WebSocketProvider.test.ts` | real sockets: handshake failure, send/receive, disconnect [ws-disconnect], reconnect and give-up, single socket, headers, heartbeat, dispose |
 | Remote config | `remoteconfig/RemoteConfigProvider.test.ts` | typed getters [config-types], defaults and removed keys, cache TTL, failed fetch |
 | Push | `pushnotifications/PushProvider.test.ts` | parsing [push-apns, push-fcm], listeners, early tap [push-cold-tap], adapter, token persistence |
-| Redaction | `redaction/Redaction.test.ts` | keys [redact-keys], URLs, nested values, analytics, crash data, linear time |
+| Redaction | `redaction/Redaction.test.ts` | keys [redact-keys], URLs, strings that start with a URL, nested values, analytics, crash data, linear time |
 | Online/offline | `connectivity/Connectivity.test.ts` | reported and polled states, listeners, interval, overlap, dispose, URL check |
 | Clock | `Clock.test.ts` | injected `TimeProvider`: expiry, cache age, breadcrumbs, screen views, elapsed time |
 | Entries | `Entries.test.ts`, `ContractCompliance.test.ts` | no Node imports in main and testing entries, no Hermes-missing globals, contracts |

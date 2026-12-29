@@ -65,7 +65,7 @@ npm install syzygy-services-rn syzygy-foundation-rn
 
 ### Redaction
 
-Secrets are hidden as `<redacted>` in logged headers and URLs, URLs inside text and error messages, event and screen names, analytics properties and traits, crash metadata and breadcrumbs, by key name (ignoring case, `-` and `_`): passwords, tokens, API keys, cookies, signatures, card and similar fields. In a URL, the userinfo and a non-empty fragment (whole) are hidden, and in query parameters `key` and `sig` are hidden too. Inside text a URL ends at white space, a quote or an angle bracket. An existing `<redacted>` is left as it is.
+Secrets are hidden as `<redacted>` in logged headers and URLs, URLs inside text and error messages, event and screen names, analytics properties and traits, crash metadata and breadcrumbs, by key name (ignoring case, `-` and `_`): passwords, tokens, API keys, cookies, signatures, card and similar fields. In a URL, the userinfo and a non-empty fragment (whole) are hidden, and in query parameters `key` and `sig` are hidden too. Inside text a URL ends at white space, a quote or an angle bracket. A logged string that starts with a URL (white space before it is ignored) is first redacted as one URL, so `?password=correct horse` is hidden whole, and text after a hidden value may be hidden with it; the message in error text such as `TypeError: https://...` is treated the same way. An existing `<redacted>` is left as it is.
 
 ### Clocks
 
