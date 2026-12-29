@@ -111,7 +111,7 @@ export interface FetchRequestInit {
   headers: Record<string, string>;
   body?: ArrayBuffer;
   signal: AbortSignal;
-  /** Set for token refresh. React Native ignores it. */
+  /** Set for token refresh and the connectivity check. React Native ignores it. */
   redirect?: 'manual';
 }
 

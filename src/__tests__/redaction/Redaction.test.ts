@@ -118,6 +118,11 @@ const PAIRS: [string, string][] = [
   ['https://h.test/p?q=a+b&flag', 'https://h.test/p?q=a+b&flag'],
   ['https://h.test/#/cb?token=x', 'https://h.test/#<redacted>'],
   ['https://h.test/#', 'https://h.test/#'],
+  ['1https://h.test/?token=x', '1https://h.test/?token=<redacted>'],
+];
+
+/** Pairs for text that holds a URL among other words. */
+const TEXT_PAIRS: [string, string][] = [
   [
     'Failed GET https://h.test/p?api_key=abc (500)',
     'Failed GET https://h.test/p?api_key=<redacted> (500)',
@@ -127,9 +132,26 @@ const PAIRS: [string, string][] = [
     'from https://a.test/?otp=1 to wss://u@b.test/x',
     'from https://a.test/?otp=<redacted> to wss://<redacted>@b.test/x',
   ],
-  ['1https://h.test/?token=x', '1https://h.test/?token=<redacted>'],
   ['no url: token=abc', 'no url: token=abc'],
 ];
+
+it.each(TEXT_PAIRS)('redacts text %s', (input, output) => {
+  expect(redactHeaders({ Referer: input })).toEqual({ Referer: output });
+  expect(redactProperties({ a: [{ note: input }] })).toEqual({ a: [{ note: output }] });
+  expect(redactProperties({ note: output })).toEqual({ note: output });
+});
+
+it.each([
+  ['https://h.test/p?password=correct horse', 'https://h.test/p?password=<redacted>'],
+  ['https://h.test/p?password=a"b c&page=2', 'https://h.test/p?password=<redacted>&page=2'],
+  ['https://h.test/p?token=<redacted>', 'https://h.test/p?token=<redacted>'],
+  ['https://user:correct horse@h.test/p', 'https://<redacted>@h.test/p'],
+  ['/p?password=correct horse', '/p?password=<redacted>'],
+  ['https://h.test/a b#access token', 'https://h.test/a b#<redacted>'],
+])('redactUrl treats the whole string as one URL: %s', (input, output) => {
+  expect(redactUrl(input)).toBe(output);
+  expect(redactUrl(output)).toBe(output);
+});
 
 it.each(PAIRS)('redacts %s', (input, output) => {
   expect(redactUrl(input)).toBe(output);

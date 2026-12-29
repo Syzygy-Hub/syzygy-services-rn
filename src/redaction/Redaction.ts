@@ -181,16 +181,41 @@ export function redactText(text: string): string {
   return result + text.slice(done);
 }
 
+/** Whether a scheme ends at `separator`, the index of a `://`. */
+function hasScheme(text: string, separator: number): boolean {
+  for (let i = separator - 1; i >= 0 && isSchemeChar(text[i]); i--) {
+    if (isLetter(text[i])) return true;
+  }
+  return false;
+}
+
+/** Hides the user info after every `scheme://` in `url`, white space and quotes included. */
+function redactUserInfo(url: string): string {
+  const authorityEnd = /[/?#]/g;
+  let result = '';
+  let done = 0;
+  for (let at = url.indexOf('://'); at >= 0; at = url.indexOf('://', at + 3)) {
+    if (!hasScheme(url, at)) continue;
+    const start = at + 3;
+    authorityEnd.lastIndex = start;
+    const end = authorityEnd.exec(url)?.index ?? url.length;
+    const userEnd = url.slice(start, end).lastIndexOf('@');
+    if (userEnd < 0) continue;
+    result += url.slice(done, start) + REDACTED;
+    done = start + userEnd;
+  }
+  return result + url.slice(done);
+}
+
 /**
- * Redacts user info, the fragment and sensitive query parameters in a URL, or in
- * every URL inside a longer text. In the query `key` and `sig` are sensitive too.
+ * Redacts user info, the fragment and sensitive query parameters in one URL. In
+ * the query `key` and `sig` are sensitive too. The whole string is the URL: a
+ * space or a quote does not end it, so a value holding one is hidden whole. Do
+ * not pass a sentence: what follows a hidden value up to the next `&` is hidden
+ * with it.
  */
 export function redactUrl(url: string): string {
-  const first = findUrl(url, 0);
-  if (!first) return redactQueryAndFragment(url);
-  const text = redactText(url);
-  // A relative URL may carry another URL, so its own query is redacted as well.
-  return first.start > 0 && !/[\s"'<>]/.test(url) ? redactQueryAndFragment(text) : text;
+  return redactQueryAndFragment(redactUserInfo(url));
 }
 
 function redact(value: unknown, seen: Set<object>): unknown {

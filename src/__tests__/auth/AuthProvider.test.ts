@@ -655,6 +655,52 @@ describe('refresh with slow storage', () => {
     await expect(storage.get(ACCESS)).resolves.toBeUndefined();
   });
 
+  const refused = async (): Promise<NetworkResponse> => {
+    throw httpError(401);
+  };
+
+  it('returns the new token for a sign-in while a rejected refresh removes the old one', async () => {
+    const { auth, storage, release } = await start(refused);
+    const first = auth.refresh();
+    await tick();
+    const joined = auth.refresh();
+    expect(joined).toBe(first);
+    auth.authenticate(token({ accessToken: 'new' }));
+    release();
+    await expect(first).resolves.toMatchObject({ accessToken: 'new' });
+    await expect(joined).resolves.toMatchObject({ accessToken: 'new' });
+    await expect(storage.get(ACCESS)).resolves.toBe('new');
+    expect(auth.state).toMatchObject({ kind: 'authenticated', token: { accessToken: 'new' } });
+  });
+
+  it('returns the newer token after a sign-out then sign-in during a refresh', async () => {
+    const answer = deferred();
+    const { auth, release } = await start(() => answer.promise);
+    const refresh = auth.refresh();
+    await tick();
+    auth.signOut();
+    auth.authenticate(token({ accessToken: 'newer' }));
+    answer.resolve(json({ access_token: 'a2' }));
+    release();
+    await expect(refresh).resolves.toMatchObject({ accessToken: 'newer' });
+  });
+
+  it('does not join the old refresh after a new sign-in', async () => {
+    const answer = deferred();
+    const handler = jest.fn(() => answer.promise);
+    const { auth, release } = await start(handler);
+    const old = auth.refresh();
+    await tick();
+    auth.authenticate(token({ accessToken: 'new', refreshToken: 'r-new' }));
+    const next = auth.refresh();
+    expect(next).not.toBe(old);
+    release();
+    await tick();
+    expect(handler).toHaveBeenCalledTimes(2);
+    answer.resolve(json({ access_token: 'a2' }));
+    await Promise.all([old, next]);
+  });
+
   it('lets a sign-out during the write win', async () => {
     const { auth, storage, release } = await start(ok);
     const refresh = auth.refresh();

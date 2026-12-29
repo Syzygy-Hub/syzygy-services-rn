@@ -78,6 +78,26 @@ describe('PollingConnectivityProvider', () => {
     provider.dispose();
   });
 
+  it('waits the interval after a check ends, and refresh() restarts the wait', async () => {
+    jest.useFakeTimers();
+    const check = jest.fn(
+      () => new Promise<boolean>((resolve) => setTimeout(() => resolve(true), 400)),
+    );
+    const provider = new PollingConnectivityProvider(check, 1000);
+    await jest.advanceTimersByTimeAsync(1399);
+    expect(check).toHaveBeenCalledTimes(1);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(check).toHaveBeenCalledTimes(2);
+    await jest.advanceTimersByTimeAsync(900);
+    void provider.refresh();
+    expect(check).toHaveBeenCalledTimes(3);
+    await jest.advanceTimersByTimeAsync(1399);
+    expect(check).toHaveBeenCalledTimes(3);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(check).toHaveBeenCalledTimes(4);
+    provider.dispose();
+  });
+
   it('never polls faster than once a second', async () => {
     jest.useFakeTimers();
     const check = jest.fn(() => true);
@@ -141,7 +161,7 @@ describe('PollingConnectivityProvider', () => {
 describe('urlConnectivityCheck', () => {
   it('sends HEAD and counts any HTTP status as online', async () => {
     const sent: [string, FetchRequestInit][] = [];
-    for (const status of [200, 404, 503]) {
+    for (const status of [200, 302, 404, 503]) {
       const check = urlConnectivityCheck('https://h.test/ping', (url, init) => {
         sent.push([url, init]);
         return answer(status);
@@ -149,6 +169,7 @@ describe('urlConnectivityCheck', () => {
       await expect(check()).resolves.toBe(true);
     }
     expect([sent[0][0], sent[0][1].method]).toEqual(['https://h.test/ping', 'HEAD']);
+    expect(sent[0][1].redirect).toBe('manual');
   });
 
   it('is offline on a transport failure', async () => {

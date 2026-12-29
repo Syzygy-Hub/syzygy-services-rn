@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [3.5.7]
+## [3.5.7] - 2026-12-29
 
 ### Added
 - `ReportedConnectivityProvider`, `PollingConnectivityProvider` and `urlConnectivityCheck`: Foundation `ConnectivityProvider`s without native code
@@ -17,11 +17,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - A non-empty URL fragment is now redacted whole
+- `PollingConnectivityProvider` waits the interval after a check ends, and `refresh()` restarts the wait
+- `urlConnectivityCheck` asks for redirects not to be followed; a 3xx status counts as online
 - Documentation of the limits of the biometric check
 
 ### Fixed
 - Redacting a URL no longer takes quadratic time on a long parameter name
 - `refresh()` overtaken by `authenticate()` returns only after the newer token has been written
+- A sign-in while a rejected refresh is removing the old token now gets the new token instead of `refreshFailed`
 
 ## [3.5.0] - 2026-12-25
 

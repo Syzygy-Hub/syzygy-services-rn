@@ -249,6 +249,8 @@ export class JWTAuthProvider implements AuthProvider {
       const deleted = this._delete();
       this._setState(AuthState.unauthenticated());
       await deleted;
+      // A sign-in made while the old token was being removed wins.
+      if (epoch !== this._epoch && this._token) return this._superseded();
       throw AuthError.refreshFailed(`HTTP ${status}`, SyzygyErrorCode.unauthenticated, failure);
     }
 
