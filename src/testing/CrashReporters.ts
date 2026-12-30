@@ -76,7 +76,6 @@ export class ConsoleCrashReporter extends BaseCrashReporter {
   }
 
   leaveBreadcrumb(message: string, metadata: Record<string, string> = {}): void {
-    // eslint-disable-next-line no-console
     console.error('[CrashReporter] BREADCRUMB:', redactText(message), redactProperties(metadata));
   }
 
@@ -86,7 +85,6 @@ export class ConsoleCrashReporter extends BaseCrashReporter {
 
   private _print(kind: string, message: string, metadata: Record<string, string>): void {
     const context = this.userContext && redactProperties(this.userContext);
-    // eslint-disable-next-line no-console
     console.error(`[CrashReporter] ${kind}`, message, this.merged(metadata), context);
   }
 }
