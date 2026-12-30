@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A logged string that starts with a URL is first redacted as one URL, so a hidden value holding a space is hidden whole; so is an error message that starts with a URL inside a stack trace
 
 ### Changed
+- Minimum Node.js raised to 22.13.
 - A non-empty URL fragment is now redacted whole
 - `PollingConnectivityProvider` waits the interval after a check ends, and `refresh()` restarts the wait
 - `urlConnectivityCheck` asks for redirects not to be followed; a 3xx status counts as online
