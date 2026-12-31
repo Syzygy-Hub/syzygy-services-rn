@@ -61,7 +61,7 @@
     "prepare": "npm run build"
   },
   "dependencies": {
-    "syzygy-foundation-rn": "^3.5.0"
+    "syzygy-foundation-rn": "^3.5.7"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.5",

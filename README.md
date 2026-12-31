@@ -28,7 +28,7 @@ Part of the Syzygy cross-platform mobile ecosystem. See the [ecosystem architect
 - React Native 0.73+
 - TypeScript 5.0+
 - Node 22.13+ for development
-- `syzygy-foundation-rn` ^3.5.0
+- `syzygy-foundation-rn` ^3.5.7
 
 ## Installation
 
