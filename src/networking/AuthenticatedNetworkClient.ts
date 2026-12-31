@@ -1,12 +1,14 @@
-import { AuthState, isExpired } from 'syzygy-foundation-rn';
+import { AuthState, SystemTimeProvider } from 'syzygy-foundation-rn';
 import type {
   AuthProvider,
   AuthToken,
   NetworkClientProtocol,
   NetworkRequest,
   NetworkResponse,
+  TimeProvider,
 } from 'syzygy-foundation-rn';
 
+import { isExpiredAt } from '../internal/time';
 import { parseOrigin } from '../internal/url';
 
 import { NetworkError } from './NetworkClient';
@@ -41,8 +43,16 @@ export class AuthenticatedNetworkClient implements NetworkClientProtocol {
   private readonly allowedHosts: readonly string[];
   private readonly _cancellers = new Set<() => void>();
   private _disposed = false;
+  private readonly timeProvider: TimeProvider;
 
-  constructor(base: NetworkClientProtocol, auth: AuthProvider, allowedHosts: readonly string[]) {
+  /** `timeProvider` is the clock for token expiry. Default: the system clock. */
+  constructor(
+    base: NetworkClientProtocol,
+    auth: AuthProvider,
+    allowedHosts: readonly string[],
+    timeProvider: TimeProvider = new SystemTimeProvider(),
+  ) {
+    this.timeProvider = timeProvider;
     this.base = base;
     this.auth = auth;
     this.allowedHosts = [...allowedHosts];
@@ -89,7 +99,7 @@ export class AuthenticatedNetworkClient implements NetworkClientProtocol {
 
     let token = AuthState.token(this.auth.state);
     let refreshed = false;
-    if (this.auth.state.kind === 'refreshing' || (token && isExpired(token))) {
+    if (this.auth.state.kind === 'refreshing' || (token && isExpiredAt(token, this.timeProvider))) {
       refreshed = true;
       token = (await this._tryRefresh()) ?? AuthState.token(this.auth.state);
     }

@@ -581,3 +581,170 @@ describe('extractExpFromJwt', () => {
     expect(extractExpFromJwt(value)).toBeUndefined();
   });
 });
+
+/** In-memory storage whose writes and removals wait until `release()`. */
+function slowStorage(): {
+  storage: InMemoryStorageProvider;
+  release: () => void;
+  hold: () => void;
+} {
+  const storage = new InMemoryStorageProvider();
+  let gate = Promise.resolve();
+  let release: () => void = () => undefined;
+  const set = storage.set.bind(storage);
+  const remove = storage.remove.bind(storage);
+  storage.set = async (value, key) => {
+    await gate;
+    await set(value, key);
+  };
+  storage.remove = async (key) => {
+    await gate;
+    await remove(key);
+  };
+  return {
+    storage,
+    release: () => release(),
+    hold: () => {
+      gate = new Promise<void>((resolve) => (release = resolve));
+    },
+  };
+}
+
+const tick = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 5));
+
+describe('refresh with slow storage', () => {
+  async function start(
+    handler: () => Promise<NetworkResponse>,
+  ): Promise<ReturnType<typeof slowStorage> & { auth: JWTAuthProvider }> {
+    const slow = slowStorage();
+    const auth = new JWTAuthProvider({
+      storage: slow.storage,
+      refresh: { endpoint },
+      network: client(handler).network,
+    });
+    await auth.restore();
+    auth.authenticate(token());
+    await auth.flush();
+    slow.hold();
+    return { ...slow, auth };
+  }
+
+  const ok = async (): Promise<NetworkResponse> => json({ access_token: 'a2', expires_in: 60 });
+
+  it('resolves only once the new token is stored', async () => {
+    const { auth, storage, release } = await start(ok);
+    let done = false;
+    const refresh = auth.refresh().then(() => (done = true));
+    await tick();
+    expect(done).toBe(false);
+    release();
+    await refresh;
+    await expect(storage.get(ACCESS)).resolves.toBe('a2');
+  });
+
+  it('rejects a refused refresh only once the old token is removed', async () => {
+    const { auth, storage, release } = await start(async () => {
+      throw httpError(401);
+    });
+    let done = false;
+    const refresh = auth.refresh().catch(() => (done = true));
+    await tick();
+    expect(done).toBe(false);
+    release();
+    await refresh;
+    await expect(storage.get(ACCESS)).resolves.toBeUndefined();
+  });
+
+  const refused = async (): Promise<NetworkResponse> => {
+    throw httpError(401);
+  };
+
+  it('returns the new token for a sign-in while a rejected refresh removes the old one', async () => {
+    const { auth, storage, release } = await start(refused);
+    const first = auth.refresh();
+    await tick();
+    const joined = auth.refresh();
+    expect(joined).toBe(first);
+    auth.authenticate(token({ accessToken: 'new' }));
+    release();
+    await expect(first).resolves.toMatchObject({ accessToken: 'new' });
+    await expect(joined).resolves.toMatchObject({ accessToken: 'new' });
+    await expect(storage.get(ACCESS)).resolves.toBe('new');
+    expect(auth.state).toMatchObject({ kind: 'authenticated', token: { accessToken: 'new' } });
+  });
+
+  it('returns the newer token after a sign-out then sign-in during a refresh', async () => {
+    const answer = deferred();
+    const { auth, release } = await start(() => answer.promise);
+    const refresh = auth.refresh();
+    await tick();
+    auth.signOut();
+    auth.authenticate(token({ accessToken: 'newer' }));
+    answer.resolve(json({ access_token: 'a2' }));
+    release();
+    await expect(refresh).resolves.toMatchObject({ accessToken: 'newer' });
+  });
+
+  it('does not join the old refresh after a new sign-in', async () => {
+    const answer = deferred();
+    const handler = jest.fn(() => answer.promise);
+    const { auth, release } = await start(handler);
+    const old = auth.refresh();
+    await tick();
+    auth.authenticate(token({ accessToken: 'new', refreshToken: 'r-new' }));
+    const next = auth.refresh();
+    expect(next).not.toBe(old);
+    release();
+    await tick();
+    expect(handler).toHaveBeenCalledTimes(2);
+    answer.resolve(json({ access_token: 'a2' }));
+    await Promise.all([old, next]);
+  });
+
+  it('lets a sign-out during the write win', async () => {
+    const { auth, storage, release } = await start(ok);
+    const refresh = auth.refresh();
+    const rejected = expect(refresh).rejects.toThrow('Token refresh cancelled');
+    await tick();
+    auth.signOut();
+    release();
+    await rejected;
+    await auth.flush();
+    await expect(storage.get(ACCESS)).resolves.toBeUndefined();
+  });
+
+  it('waits for the write of a token that replaced the refresh', async () => {
+    const answer = deferred();
+    const { auth, storage, release } = await start(() => answer.promise);
+    let result: AuthToken | undefined;
+    const refresh = auth.refresh().then((value) => (result = value));
+    await tick();
+    auth.authenticate(token({ accessToken: 'new' }));
+    answer.resolve(json({ access_token: 'a2' }));
+    await tick();
+    expect(result).toBeUndefined();
+    release();
+    await refresh;
+    expect(result?.accessToken).toBe('new');
+    await expect(storage.get(ACCESS)).resolves.toBe('new');
+  });
+
+  it('returns the token and logs no values when the write fails', async () => {
+    const storage = new InMemoryStorageProvider();
+    const logged: unknown[] = [];
+    const auth = new JWTAuthProvider({
+      storage,
+      refresh: { endpoint },
+      network: client(ok).network,
+      logger: { warning: (...args: unknown[]) => logged.push(args) } as never,
+    });
+    await auth.restore();
+    auth.authenticate(token());
+    await auth.flush();
+    storage.set = async () => {
+      throw new Error('disk full a2 r1');
+    };
+    await expect(auth.refresh()).resolves.toMatchObject({ accessToken: 'a2' });
+    expect(logged).toEqual([['[JWTAuthProvider] Could not update the stored session']]);
+  });
+});

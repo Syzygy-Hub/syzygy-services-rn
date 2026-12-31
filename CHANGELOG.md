@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.5.7] - 2026-12-31
+
+### Added
+- `ReportedConnectivityProvider`, `PollingConnectivityProvider` and `urlConnectivityCheck`: Foundation `ConnectivityProvider`s without native code
+- A Foundation `TimeProvider` can be passed to `JWTAuthProvider`, `AuthenticatedNetworkClient`, `FetchNetworkClient`, `NetworkRemoteConfigProvider` and the in-memory analytics, crash and remote config doubles
+- More sensitive names are redacted, and `key` and `sig` in URL query parameters
+- URLs are redacted inside ordinary text, header values, crash and breadcrumb messages, and error messages and stacks
+- A logged string that starts with a URL is first redacted as one URL, so a hidden value holding a space is hidden whole; so is an error message that starts with a URL inside a stack trace
+
+### Changed
+- Requires Foundation 3.5.7.
+- Minimum Node.js raised to 22.13.
+- A non-empty URL fragment is now redacted whole
+- `PollingConnectivityProvider` waits the interval after a check ends, and `refresh()` restarts the wait
+- `urlConnectivityCheck` asks for redirects not to be followed; a 3xx status counts as online
+- Documentation of the limits of the biometric check
+
+### Fixed
+- Redacting a URL no longer takes quadratic time on a long parameter name
+- `refresh()` overtaken by `authenticate()` returns only after the newer token has been written
+- A sign-in while a rejected refresh is removing the old token now gets the new token instead of `refreshFailed`
+
 ## [3.5.0] - 2026-12-25
 
 Requires `syzygy-foundation-rn` ^3.5.0. Contains breaking changes.
@@ -125,7 +147,8 @@ Requires `syzygy-foundation-rn` ^3.5.0. Contains breaking changes.
 - CrashReporter interface and console crash logging stub
 - WebSocketProvider interface and native WebSocket implementation stub
 
-[Unreleased]: https://github.com/Syzygy-Hub/syzygy-services-rn/compare/3.5.0...HEAD
+[Unreleased]: https://github.com/Syzygy-Hub/syzygy-services-rn/compare/3.5.7...HEAD
+[3.5.7]: https://github.com/Syzygy-Hub/syzygy-services-rn/compare/3.5.0...3.5.7
 [3.5.0]: https://github.com/Syzygy-Hub/syzygy-services-rn/compare/3.0.0...3.5.0
 [3.0.0]: https://github.com/Syzygy-Hub/syzygy-services-rn/compare/1.2.0...3.0.0
 [1.2.0]: https://github.com/Syzygy-Hub/syzygy-services-rn/compare/1.1.0...1.2.0

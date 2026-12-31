@@ -6,6 +6,5 @@ export function warn(logger: LoggerProtocol | undefined, message: string): void 
     logger.warning(message);
     return;
   }
-  // eslint-disable-next-line no-console
   console.warn(message);
 }

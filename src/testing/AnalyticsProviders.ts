@@ -1,14 +1,13 @@
-import { createAnalyticsEvent, SyzygyID } from 'syzygy-foundation-rn';
-import type { AnalyticsEvent, AnalyticsProperties } from 'syzygy-foundation-rn';
+import { createAnalyticsEvent, SystemTimeProvider, SyzygyID } from 'syzygy-foundation-rn';
+import type { AnalyticsEvent, AnalyticsProperties, TimeProvider } from 'syzygy-foundation-rn';
 
 import type { ExtendedAnalyticsProvider } from '../analytics/AnalyticsProvider';
-import { REDACTED, redactProperties } from '../redaction/Redaction';
+import { REDACTED, redactProperties, redactText } from '../redaction/Redaction';
 
 declare const __DEV__: boolean | undefined;
 
 function log(...args: unknown[]): void {
   if (typeof __DEV__ !== 'undefined' && __DEV__) {
-    // eslint-disable-next-line no-console
     console.log(...args);
   }
 }
@@ -16,6 +15,12 @@ function log(...args: unknown[]): void {
 abstract class BaseAnalyticsProvider implements ExtendedAnalyticsProvider {
   private _userProperties: AnalyticsProperties = {};
   private _sessionId: string = SyzygyID.generate().rawValue;
+  private readonly timeProvider: TimeProvider;
+
+  /** `timeProvider` stamps the screen view events. Default: the system clock. */
+  constructor(timeProvider: TimeProvider = new SystemTimeProvider()) {
+    this.timeProvider = timeProvider;
+  }
 
   abstract track(event: AnalyticsEvent): void;
 
@@ -23,6 +28,7 @@ abstract class BaseAnalyticsProvider implements ExtendedAnalyticsProvider {
   protected prepare(event: AnalyticsEvent): AnalyticsEvent {
     return {
       ...event,
+      name: redactText(event.name),
       properties: { ...redactProperties(event.properties), sessionId: this._sessionId },
     };
   }
@@ -37,7 +43,8 @@ abstract class BaseAnalyticsProvider implements ExtendedAnalyticsProvider {
   }
 
   trackScreen(screenName: string, properties: AnalyticsProperties = {}): void {
-    this.track(createAnalyticsEvent('screen_view', { screenName, ...properties }));
+    const event = createAnalyticsEvent('screen_view', { screenName, ...properties });
+    this.track({ ...event, timestamp: this.timeProvider.now() });
   }
 
   setUserProperties(properties: AnalyticsProperties): void {
@@ -86,7 +93,7 @@ export class InMemoryAnalyticsProvider extends BaseAnalyticsProvider {
   }
 
   trackScreen(screenName: string, properties: AnalyticsProperties = {}): void {
-    this.screenViews.push(screenName);
+    this.screenViews.push(redactText(screenName));
     super.trackScreen(screenName, properties);
   }
 }

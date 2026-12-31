@@ -73,7 +73,6 @@ describe('InMemoryRemoteConfigProvider', () => {
 
 function makeNetworkClient(responseBody: Record<string, unknown>): NetworkClientProtocol {
   return {
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars
     execute: async (_req: NetworkRequest): Promise<NetworkResponse> => {
       const data = new TextEncoder().encode(JSON.stringify(responseBody));
       return {
@@ -173,7 +172,6 @@ describe('NetworkRemoteConfigProvider — cache TTL', () => {
   function makeCountingClient(responseBody: Record<string, unknown>) {
     let callCount = 0;
     const client: import('syzygy-foundation-rn').NetworkClientProtocol = {
-      // eslint-disable-next-line @typescript-eslint/no-unused-vars
       execute: async (_req: import('syzygy-foundation-rn').NetworkRequest) => {
         callCount++;
         const data = new TextEncoder().encode(JSON.stringify(responseBody));

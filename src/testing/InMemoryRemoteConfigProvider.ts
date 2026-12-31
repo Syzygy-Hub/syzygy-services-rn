@@ -1,3 +1,6 @@
+import { SystemTimeProvider } from 'syzygy-foundation-rn';
+import type { TimeProvider } from 'syzygy-foundation-rn';
+
 import type { RemoteConfigProvider } from '../remoteconfig/RemoteConfigProvider';
 
 /** Seeded {@link RemoteConfigProvider} for tests. */
@@ -5,12 +8,18 @@ export class InMemoryRemoteConfigProvider implements RemoteConfigProvider {
   private store: Record<string, unknown>;
   private _lastFetchTime: number | undefined;
 
-  constructor(initialValues: Record<string, unknown> = {}) {
+  private readonly timeProvider: TimeProvider;
+
+  constructor(
+    initialValues: Record<string, unknown> = {},
+    timeProvider: TimeProvider = new SystemTimeProvider(),
+  ) {
+    this.timeProvider = timeProvider;
     this.store = { ...initialValues };
   }
 
   async fetch(): Promise<void> {
-    this._lastFetchTime = Date.now();
+    this._lastFetchTime = this.timeProvider.now().millisecondsSinceEpoch;
   }
 
   setValue(key: string, value: unknown): void {
