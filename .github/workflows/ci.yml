@@ -14,4 +14,4 @@ jobs:
     with:
       breaking_check: true
       node_version: '22'
-      eslint_config: '.eslintrc.ts.json'
+      eslint_config: 'eslint.config.mjs'
